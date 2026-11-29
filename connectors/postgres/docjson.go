@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"strconv"
@@ -98,17 +99,7 @@ func (r documentRules) fields(doc bson.Raw, path string, array bool, primaryKey 
 func (r documentRules) value(v bson.RawValue, path string) ([]byte, error) {
 	switch v.Type {
 	case bson.TypeString:
-		s, ok := v.StringValueOK()
-		if !ok || v.Value[len(v.Value)-1] != 0 {
-			return nil, fmt.Errorf("malformed BSON string at %q", path)
-		}
-		if !r.stripNUL || !utf8.ValidString(s) {
-			return nil, checkText(s, path)
-		}
-		if strings.IndexByte(s, 0) < 0 {
-			return nil, nil
-		}
-		return bsoncore.AppendString(nil, strings.ReplaceAll(s, "\x00", "")), nil
+		return r.stringValue(v.Value, path)
 	case bson.TypeJavaScript:
 		s, _ := v.JavaScriptOK()
 		return nil, checkText(s, path)
@@ -141,6 +132,42 @@ func (r documentRules) value(v bson.RawValue, path string) ([]byte, error) {
 		return r.fields(v.Value, path, v.Type == bson.TypeArray, nil)
 	}
 	return nil, nil
+}
+
+func (r documentRules) stringValue(raw []byte, path string) ([]byte, error) {
+	size, data, ok := bsoncore.ReadLength(raw)
+	if !ok || size < 1 || int(size) != len(data) || data[len(data)-1] != 0 {
+		return nil, fmt.Errorf("malformed BSON string at %q", path)
+	}
+	payload := data[:len(data)-1]
+	if !utf8.Valid(payload) {
+		return nil, fmt.Errorf("invalid UTF-8 in value at %q", path)
+	}
+	firstNUL := bytes.IndexByte(payload, 0)
+	if firstNUL < 0 {
+		return nil, nil
+	}
+	if !r.stripNUL {
+		return nil, fmt.Errorf("U+0000 in value at %q", path)
+	}
+	tail := payload[firstNUL+1:]
+	remainingNULs := bytes.Count(tail, []byte{0})
+	out := make([]byte, len(raw)-1-remainingNULs)
+	bsoncore.UpdateLength(out, 0, int32(len(out)-4))
+	writeAt := 4 + copy(out[4:], payload[:firstNUL])
+	switch {
+	case remainingNULs == 0:
+		copy(out[writeAt:], tail)
+	case remainingNULs < len(tail):
+		for _, b := range tail {
+			out[writeAt] = b
+			if b != 0 {
+				writeAt++
+			}
+		}
+		out[writeAt] = 0
+	}
+	return out, nil
 }
 
 func checkText(s, path string) error {

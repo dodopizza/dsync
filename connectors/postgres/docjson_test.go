@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -23,6 +24,29 @@ func encodeDoc(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	return bson.MarshalExtJSON(doc, true, false)
+}
+
+func TestDocumentStringAllocatesOnlyForTheReplacement(t *testing.T) {
+	rules := documentRules{stripNUL: true}
+	half := strings.Repeat("x", 2048)
+	for _, tc := range []struct {
+		name, value string
+		maxAllocs   float64
+	}{
+		{"clean", half + half, 0},
+		{"one NUL", half + "\x00" + half, 1},
+		{"multiple NULs", half + "\x00\x00" + half + "\x00", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := rawValue(t, tc.value)
+			allocs := testing.AllocsPerRun(100, func() {
+				if _, err := rules.value(value, "note"); err != nil {
+					t.Fatal(err)
+				}
+			})
+			assert.LessOrEqual(t, allocs, tc.maxAllocs)
+		})
+	}
 }
 
 func TestEncodeDocCanonicalExtendedJSON(t *testing.T) {
