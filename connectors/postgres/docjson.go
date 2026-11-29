@@ -143,18 +143,17 @@ func (r documentRules) stringValue(raw []byte, path string) ([]byte, error) {
 	if !utf8.Valid(payload) {
 		return nil, fmt.Errorf("invalid UTF-8 in value at %q", path)
 	}
-	firstNUL := bytes.IndexByte(payload, 0)
-	if firstNUL < 0 {
+	prefix, tail, found := bytes.Cut(payload, []byte{0})
+	if !found {
 		return nil, nil
 	}
 	if !r.stripNUL {
 		return nil, fmt.Errorf("U+0000 in value at %q", path)
 	}
-	tail := payload[firstNUL+1:]
 	remainingNULs := bytes.Count(tail, []byte{0})
 	out := make([]byte, len(raw)-1-remainingNULs)
 	bsoncore.UpdateLength(out, 0, int32(len(out)-4))
-	writeAt := 4 + copy(out[4:], payload[:firstNUL])
+	writeAt := 4 + copy(out[4:], prefix)
 	switch {
 	case remainingNULs == 0:
 		copy(out[writeAt:], tail)
