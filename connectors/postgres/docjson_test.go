@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -18,11 +19,34 @@ func rawDoc(t *testing.T, v any) []byte {
 }
 
 func encodeDoc(raw []byte) ([]byte, error) {
-	doc := bson.Raw(raw)
-	if err := validateDoc(doc); err != nil {
+	doc, err := prepareDoc(raw, []string{docIDColumn})
+	if err != nil {
 		return nil, err
 	}
 	return bson.MarshalExtJSON(doc, true, false)
+}
+
+func TestDocumentStringAllocatesOnlyForTheReplacement(t *testing.T) {
+	rules := documentRules{stripNUL: true}
+	half := strings.Repeat("x", 2048)
+	for _, tc := range []struct {
+		name, value string
+		maxAllocs   float64
+	}{
+		{"clean", half + half, 0},
+		{"one NUL", half + "\x00" + half, 1},
+		{"multiple NULs", half + "\x00\x00" + half + "\x00", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := rawValue(t, tc.value)
+			allocs := testing.AllocsPerRun(100, func() {
+				if _, err := rules.value(value, "note"); err != nil {
+					t.Fatal(err)
+				}
+			})
+			assert.LessOrEqual(t, allocs, tc.maxAllocs)
+		})
+	}
 }
 
 func TestEncodeDocCanonicalExtendedJSON(t *testing.T) {
@@ -81,17 +105,17 @@ func TestEncodeDocIsDeterministicAndRoundTrips(t *testing.T) {
 	assert.Equal(t, doc, []byte(back))
 }
 
-func TestEncodeDocRejectsNULNamingTheFieldPath(t *testing.T) {
+func TestEncodeDocRejectsNULInKeysAndTypedTextNamingTheFieldPath(t *testing.T) {
 	for name, tc := range map[string]struct {
 		doc  []byte
 		path string
 	}{
-		"top level string": {rawDoc(t, bson.D{{Key: "a", Value: "x\x00y"}}), "a"},
-		"nested array":     {rawDoc(t, bson.D{{Key: "a", Value: bson.D{{Key: "b", Value: bson.A{"ok", "p\x00q"}}}}}), "a.b[1]"},
-		"javascript":       {rawDoc(t, bson.D{{Key: "c", Value: bson.JavaScript("f\x00")}}), "c"},
-		"symbol":           {rawDoc(t, bson.D{{Key: "s", Value: bson.Symbol("\x00")}}), "s"},
-		"code scope": {rawDoc(t, bson.D{{Key: "w", Value: bson.CodeWithScope{Code: "ok", Scope: bson.D{{Key: "v", Value: "\x00"}}}}}),
-			"w.$scope.v"},
+		"string id":  {rawDoc(t, bson.D{{Key: "_id", Value: "x\x00y"}}), "_id"},
+		"nested id":  {rawDoc(t, bson.D{{Key: "_id", Value: bson.D{{Key: "b", Value: bson.A{"ok", "p\x00q"}}}}}), "_id.b[1]"},
+		"javascript": {rawDoc(t, bson.D{{Key: "c", Value: bson.JavaScript("f\x00")}}), "c"},
+		"symbol":     {rawDoc(t, bson.D{{Key: "s", Value: bson.Symbol("\x00")}}), "s"},
+		"code scope": {rawDoc(t, bson.D{{Key: "w", Value: bson.CodeWithScope{Code: "\x00", Scope: bson.D{{Key: "v", Value: "ok"}}}}}),
+			"w"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := encodeDoc(tc.doc)
@@ -139,6 +163,36 @@ func TestEncodeDocRejectsMalformedBSONWithoutEchoingIt(t *testing.T) {
 
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "secret")
+}
+
+func TestEncodeDocRejectsInvalidFramingBeforeStrippingNUL(t *testing.T) {
+	scope := bson.D{{Key: "s", Value: "a\x00b"}}
+	check := func(t *testing.T, field bson.RawValue) {
+		t.Helper()
+		raw := bsoncore.BuildDocument(nil, bsoncore.AppendValueElement(nil, "v", bsoncore.Value{Type: bsoncore.Type(field.Type), Data: field.Value}))
+		_, err := encodeDoc(raw)
+		require.Error(t, err)
+	}
+	for _, value := range []any{"a\x00b", scope, bson.A{"a\x00b"}} {
+		field := rawValue(t, value)
+		t.Run(field.Type.String(), func(t *testing.T) {
+			field.Value[len(field.Value)-1] = 'x'
+			check(t, field)
+		})
+	}
+
+	t.Run("scope length", func(t *testing.T) {
+		code := bsoncore.AppendCodeWithScope(nil, "f()", rawDoc(t, scope))
+		code = append(code, 0)
+		bsoncore.UpdateLength(code, 0, int32(len(code)))
+		check(t, bson.RawValue{Type: bson.TypeCodeWithScope, Value: code})
+	})
+	t.Run("code terminator", func(t *testing.T) {
+		doc := rawDoc(t, scope)
+		code := bsoncore.AppendCodeWithScope(nil, "f()", doc)
+		code[len(code)-len(doc)-1] = 'x'
+		check(t, bson.RawValue{Type: bson.TypeCodeWithScope, Value: code})
+	})
 }
 
 func TestEncodeDocRejectsExtendedJSONWrapperKeysNamingThePath(t *testing.T) {

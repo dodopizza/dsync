@@ -204,8 +204,8 @@ func keyValues(primaryKey []string, id string, values map[string]any) ([]any, er
 }
 
 func (p *docPlan) args(raw []byte, now time.Time) ([]any, error) {
-	doc := bson.Raw(raw)
-	if err := validateDoc(doc); err != nil {
+	doc, err := prepareDoc(raw, p.table.PrimaryKey)
+	if err != nil {
 		return nil, err
 	}
 	idValue, err := doc.LookupErr(idField)
