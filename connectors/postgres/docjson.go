@@ -2,93 +2,145 @@ package postgres
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
-func validateDoc(doc bson.Raw) error {
-	if err := doc.Validate(); err != nil {
-		return fmt.Errorf("malformed BSON document")
-	}
-	return checkDocument(doc, "", rejectWrapperKey)
+type documentRules struct {
+	checkKey func(path, key string) error
+	stripNUL bool
 }
 
-func checkDocument(doc bson.Raw, path string, keyCheck func(path, key string) error) error {
+func prepareDoc(doc bson.Raw, primaryKey []string) (bson.Raw, error) {
+	size, _, ok := bsoncore.ReadLength(doc)
+	if !ok || size < 5 || int(size) != len(doc) {
+		return nil, fmt.Errorf("malformed BSON document")
+	}
+	if err := doc.Validate(); err != nil {
+		return nil, fmt.Errorf("malformed BSON document")
+	}
+	rules := documentRules{checkKey: rejectWrapperKey, stripNUL: true}
+	replacement, err := rules.fields(doc, "", false, primaryKey)
+	if err != nil {
+		return nil, err
+	}
+	if replacement != nil {
+		return replacement, nil
+	}
+	return doc, nil
+}
+
+func (r documentRules) fields(doc bson.Raw, path string, array bool, primaryKey []string) ([]byte, error) {
 	elements, err := doc.Elements()
 	if err != nil {
-		return fmt.Errorf("malformed BSON document")
+		return nil, fmt.Errorf("malformed BSON document")
 	}
-	seen := make(map[string]struct{}, len(elements))
-	for _, el := range elements {
+	var seen map[string]struct{}
+	if !array {
+		seen = make(map[string]struct{}, len(elements))
+	}
+	changed := false
+	for i, el := range elements {
 		key := el.Key()
-		child := joinPath(path, key)
-		if !utf8.ValidString(key) {
-			return fmt.Errorf("invalid UTF-8 in field name under %q", path)
+		var child string
+		rules := r
+		if array {
+			child = path + "[" + strconv.Itoa(i) + "]"
+		} else {
+			child = joinPath(path, key)
+			if !utf8.ValidString(key) {
+				return nil, fmt.Errorf("invalid UTF-8 in field name under %q", path)
+			}
+			if _, dup := seen[key]; dup {
+				return nil, fmt.Errorf("duplicate field %q", child)
+			}
+			seen[key] = struct{}{}
+			if err := r.checkKey(child, key); err != nil {
+				return nil, err
+			}
+			if primaryKey != nil && (key == idField || key != docIDColumn && slices.Contains(primaryKey, key)) {
+				rules.stripNUL = false
+			}
 		}
-		if _, dup := seen[key]; dup {
-			return fmt.Errorf("duplicate field %q", child)
+		v := el.Value()
+		data, err := rules.value(v, child)
+		if err != nil {
+			return nil, err
 		}
-		seen[key] = struct{}{}
-		if err := keyCheck(child, key); err != nil {
-			return err
-		}
-		if err := checkValue(el.Value(), child, keyCheck); err != nil {
-			return err
+		if data != nil {
+			elements[i] = bsoncore.AppendValueElement(nil, key, bsoncore.Value{Type: bsoncore.Type(v.Type), Data: data})
+			changed = true
 		}
 	}
-	return nil
+	if !changed {
+		return nil, nil
+	}
+	if array {
+		err = bson.RawArray(doc).Validate()
+	} else {
+		err = doc.Validate()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("malformed BSON container at %q", path)
+	}
+	fields := make([][]byte, len(elements))
+	for i, el := range elements {
+		fields[i] = el
+	}
+	return bsoncore.BuildDocument(make([]byte, 0, len(doc)), fields...), nil
 }
 
-func checkValue(v bson.RawValue, path string, keyCheck func(path, key string) error) error {
+func (r documentRules) value(v bson.RawValue, path string) ([]byte, error) {
 	switch v.Type {
 	case bson.TypeString:
-		s, _ := v.StringValueOK()
-		return checkText(s, path)
+		s, ok := v.StringValueOK()
+		if !ok || v.Value[len(v.Value)-1] != 0 {
+			return nil, fmt.Errorf("malformed BSON string at %q", path)
+		}
+		if !r.stripNUL || !utf8.ValidString(s) {
+			return nil, checkText(s, path)
+		}
+		if strings.IndexByte(s, 0) < 0 {
+			return nil, nil
+		}
+		return bsoncore.AppendString(nil, strings.ReplaceAll(s, "\x00", "")), nil
 	case bson.TypeJavaScript:
 		s, _ := v.JavaScriptOK()
-		return checkText(s, path)
+		return nil, checkText(s, path)
 	case bson.TypeSymbol:
 		s, _ := v.SymbolOK()
-		return checkText(s, path)
+		return nil, checkText(s, path)
 	case bson.TypeRegex:
 		pattern, options, _ := v.RegexOK()
 		if err := checkText(pattern, path); err != nil {
-			return err
+			return nil, err
 		}
-		return checkText(options, path)
+		return nil, checkText(options, path)
 	case bson.TypeDBPointer:
 		ns, _, _ := v.DBPointerOK()
-		return checkText(ns, path)
+		return nil, checkText(ns, path)
 	case bson.TypeCodeWithScope:
-		code, scope, _ := v.CodeWithScopeOK()
+		code, scope, rest, ok := bsoncore.ReadCodeWithScope(v.Value)
+		if !ok || len(rest) != 0 || v.Value[len(v.Value)-len(scope)-1] != 0 {
+			return nil, fmt.Errorf("malformed BSON code with scope at %q", path)
+		}
 		if err := checkText(code, path); err != nil {
-			return err
+			return nil, err
 		}
-		return checkDocument(scope, joinPath(path, "$scope"), keyCheck)
-	case bson.TypeEmbeddedDocument:
-		doc, _ := v.DocumentOK()
-		return checkDocument(doc, path, keyCheck)
-	case bson.TypeArray:
-		return checkArray(v, path, keyCheck)
-	}
-	return nil
-}
-
-func checkArray(v bson.RawValue, path string, keyCheck func(path, key string) error) error {
-	arr, _ := v.ArrayOK()
-	values, err := arr.Values()
-	if err != nil {
-		return fmt.Errorf("malformed BSON document")
-	}
-	for i, item := range values {
-		if err := checkValue(item, path+"["+strconv.Itoa(i)+"]", keyCheck); err != nil {
-			return err
+		data, err := r.fields(bson.Raw(scope), joinPath(path, "$scope"), false, nil)
+		if data != nil {
+			return bsoncore.AppendCodeWithScope(nil, code, data), nil
 		}
+		return nil, err
+	case bson.TypeEmbeddedDocument, bson.TypeArray:
+		return r.fields(v.Value, path, v.Type == bson.TypeArray, nil)
 	}
-	return nil
+	return nil, nil
 }
 
 func checkText(s, path string) error {

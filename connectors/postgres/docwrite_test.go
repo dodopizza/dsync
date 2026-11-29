@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -198,12 +199,57 @@ func TestDocBatchArgsChecksEncodingBeforeID(t *testing.T) {
 	plan := testPlan(t, PostgresSettings{})
 	duplicate := bsoncore.NewDocumentBuilder().AppendString("a", "x").AppendString("a", "y").Build()
 	for name, raw := range map[string][]byte{
-		"U+0000":         rawDoc(t, bson.D{{Key: "a", Value: "x\x00y"}}),
+		"invalid UTF-8":  rawDoc(t, bson.D{{Key: "a", Value: "x\xffy"}}),
 		"duplicate keys": duplicate,
 	} {
 		_, err := docBatchArgs(plan, [][]byte{raw}, time.Time{})
 		require.Error(t, err, name)
 		assert.NotContains(t, err.Error(), "_id", name)
+	}
+}
+
+func TestDocumentWriteStripsNULFromStringValues(t *testing.T) {
+	plan, err := buildDocPlan("app.items", docTable{
+		Columns:    []docColumn{{Name: "moved", Type: "text", Move: true}, {Name: "copied", Type: "text"}, {Name: "nested", Type: "jsonb", Move: true}},
+		PrimaryKey: []string{"id"},
+	}, PostgresSettings{})
+	require.NoError(t, err)
+	source := rawDoc(t, bson.D{
+		{Key: "_id", Value: "k"},
+		{Key: "moved", Value: "\x00hé\x00🙂\x00"},
+		{Key: "copied", Value: "a\x00b"},
+		{Key: "nested", Value: bson.A{"\x00\x00", bson.D{{Key: "_id", Value: "x\x00y"}}, `\u0000`}},
+		{Key: "id", Value: "a\x00b"},
+		{Key: "bin", Value: bson.Binary{Data: []byte{0, 1, 0}}},
+		{Key: "js", Value: bson.CodeWithScope{Code: "f()", Scope: bson.D{{Key: "s", Value: "q\x00r"}}}},
+	})
+	original := bytes.Clone(source)
+
+	args, err := plan.args(source, time.Time{})
+
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"_id":"k","copied":"ab","id":"ab","bin":{"$binary":{"base64":"AAEA","subType":"00"}},"js":{"$code":"f()","$scope":{"s":"qr"}}}`, string(args[1].([]byte)))
+	assert.Equal(t, "hé🙂", args[2])
+	assert.Equal(t, "ab", args[3])
+	assert.JSONEq(t, `["",{"_id":"xy"},"\\u0000"]`, string(args[4].([]byte)))
+	assert.Equal(t, original, source)
+}
+
+func TestDocumentWriteRejectsNULInIdentityAndInvalidText(t *testing.T) {
+	plan := testPlan(t, PostgresSettings{})
+	for _, tc := range []struct {
+		id, region, payload any
+		path                string
+	}{
+		{"k\x00", "r", "ok", "_id"},
+		{bson.D{{Key: "part", Value: "k\x00"}}, "r", "ok", "_id.part"},
+		{"k", "r\x00", "ok", "Region"},
+		{"k", "r", "\xc2\x00\xa2", "payload"},
+		{"k", "r", bson.JavaScript("f\x00"), "payload"},
+	} {
+		raw := rawDoc(t, bson.D{{Key: "_id", Value: tc.id}, {Key: "Region", Value: tc.region}, {Key: "payload", Value: tc.payload}})
+		_, err := plan.args(raw, time.Time{})
+		require.ErrorContains(t, err, tc.path)
 	}
 }
 

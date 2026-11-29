@@ -29,10 +29,11 @@ func deleteUpdate(id ...*adiomv1.BsonValue) *adiomv1.Update {
 
 func TestDocUpdateStatementsUseTheCopyUpsertForInsertAndUpdate(t *testing.T) {
 	plan := testPlan(t, PostgresSettings{UpdatedAtColumn: "updated_at"})
-	raw := rawDoc(t, bson.D{{Key: "_id", Value: int32(1)}, {Key: "Region", Value: "eu"}})
+	raw := rawDoc(t, bson.D{{Key: "_id", Value: int32(1)}, {Key: "Region", Value: "eu"}, {Key: "note", Value: "a\x00b"}})
 	when := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
 	want, err := docBatchArgs(plan, [][]byte{raw}, when)
 	require.NoError(t, err)
+	assert.JSONEq(t, `{"_id":{"$numberInt":"1"},"Region":"eu","note":"ab"}`, string(want[0].args[1].([]byte)))
 
 	for _, kind := range []adiomv1.UpdateType{adiomv1.UpdateType_UPDATE_TYPE_INSERT, adiomv1.UpdateType_UPDATE_TYPE_UPDATE} {
 		got, err := docUpdateStatements(plan, []*adiomv1.Update{upsertUpdate(kind, []*adiomv1.BsonValue{idPart(t, "", int64(1))}, raw)}, when)

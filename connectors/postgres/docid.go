@@ -142,7 +142,8 @@ func checkStructuredID(rv bson.RawValue, validated bson.Raw) error {
 	if err := validated.Validate(); err != nil {
 		return malformedID(rv.Type)
 	}
-	return checkValue(rv, "", rejectDollarKey)
+	_, err := (documentRules{checkKey: rejectDollarKey}).value(rv, "")
+	return err
 }
 
 func marshalCanonical(doc bson.Raw) (string, error) {

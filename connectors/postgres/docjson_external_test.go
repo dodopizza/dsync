@@ -71,11 +71,10 @@ func TestEncodeDocThroughJSONBColumn(t *testing.T) {
 		assert.Equal(t, `{"m": 1.50, "n": 100}`, roundTrip(t, `{"m":1.50,"n":1e2}`))
 	})
 
-	t.Run("jsonb rejects U+0000 that encodeDoc already rejects", func(t *testing.T) {
-		_, err := encodeDoc(rawDoc(t, bson.D{{Key: "a", Value: "x\x00y"}}))
-		require.Error(t, err)
-		_, dbErr := admin.Exec(ctx, `SELECT $1::jsonb`, `{"a":"x\u0000y"}`)
-		assert.Error(t, dbErr)
+	t.Run("strips a NUL before writing JSONB and preserves a literal escape", func(t *testing.T) {
+		sent, err := encodeDoc(rawDoc(t, bson.D{{Key: "a", Value: "x\x00y"}, {Key: "b", Value: `\u0000`}}))
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"a":"xy","b":"\\u0000"}`, roundTrip(t, string(sent)))
 	})
 }
 
