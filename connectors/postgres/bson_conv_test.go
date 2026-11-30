@@ -47,7 +47,26 @@ func TestColumnModeUUIDAndNUL(t *testing.T) {
 	if _, err := bsonToMap(NewBSONRegistry(), clean, true, false); err == nil {
 		t.Fatal("legacy UUID accepted without flag")
 	}
-	keys := sourceKeyFormats{"_id": "uuid-n-string"}
+	if err := (sourceKeyFormats{"_id": "uuid-n-string"}).checkDocument(doc, nil, true); err == nil {
+		t.Fatal("binary key accepted as a string key")
+	}
+	var keys sourceKeyFormats
+	if err := keys.add("_id", "uuid", "dsync-key:csharp-legacy-uuid", false); err != nil {
+		t.Fatal(err)
+	}
+	query, err := keys.scanQuery("public.items", []string{"_id"}, nil)
+	if err != nil || query != `SELECT ARRAY['l:' || "_id"::text] FROM "public"."items" ORDER BY "_id"` {
+		t.Fatalf("witness query = %s, error = %v", query, err)
+	}
+	witnessID, err := decodeID("l:03020100-0504-0706-0809-0a0b0c0d0e0f")
+	if err != nil || !reflect.DeepEqual(witnessID, bson.Raw(doc).Lookup("_id")) {
+		t.Fatalf("witness ID = %v, error = %v", witnessID, err)
+	}
+	update := &adiomv1.Update{Type: adiomv1.UpdateType_UPDATE_TYPE_DELETE, Id: []*adiomv1.BsonValue{{Name: "_id", Type: uint32(witnessID.Type), Data: witnessID.Value}}}
+	ops, err := planPostgresUpdates(NewBSONRegistry(), sinkTableMetadata{PrimaryKey: []string{"_id"}, SourceKeys: keys, Columns: []sinkColumnMetadata{{Name: "_id"}}}, true, true, []*adiomv1.Update{update})
+	if err != nil || len(ops) != 1 || !ops[0].delete || ops[0].values[0] != got["_id"] {
+		t.Fatalf("delete = %#v, error = %v", ops, err)
+	}
 	if err := keys.checkDocument(doc, nil, true); err != nil {
 		t.Fatal(err)
 	}
@@ -62,6 +81,13 @@ func TestColumnModeUUIDAndNUL(t *testing.T) {
 		if _, err := stripColumnNUL(bad, []string{key}); err == nil {
 			t.Fatalf("NUL in key %q accepted", key)
 		}
+	}
+	badID, err := bson.Marshal(bson.M{"_id": bson.M{"part": "x\x00y"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stripColumnNUL(badID, []string{"tenant"}); err == nil {
+		t.Fatal("NUL in source _id accepted")
 	}
 }
 

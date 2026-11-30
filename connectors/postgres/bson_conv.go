@@ -15,6 +15,7 @@ func bsonToMap(reg *bson.Registry, data []byte, preserveID, csharpLegacyUUID boo
 	var m map[string]interface{}
 	dec := bson.NewDecoder(bson.NewDocumentReader(bytes.NewReader(data)))
 	dec.SetRegistry(reg)
+	dec.DefaultDocumentMap()
 	if err := dec.Decode(&m); err != nil {
 		return nil, err
 	}
@@ -56,14 +57,11 @@ func bsonValueForPostgres(field string, value interface{}, csharpLegacyUUID bool
 		if len(binary.Data) != 16 {
 			return nil, fmt.Errorf("BSON UUID field %q has %d bytes, expected 16", field, len(binary.Data))
 		}
-		var uuid [16]byte
-		copy(uuid[:], binary.Data)
+		data := binary.Data
 		if binary.Subtype == bson.TypeBinaryUUIDOld {
-			uuid[0], uuid[1], uuid[2], uuid[3] = uuid[3], uuid[2], uuid[1], uuid[0]
-			uuid[4], uuid[5] = uuid[5], uuid[4]
-			uuid[6], uuid[7] = uuid[7], uuid[6]
+			data = swapLegacyUUID(data)
 		}
-		return pgtype.UUID{Bytes: uuid, Valid: true}, nil
+		return pgtype.UUID{Bytes: [16]byte(data), Valid: true}, nil
 	default:
 		return value, nil
 	}
@@ -88,22 +86,6 @@ func bsonJSONValue(value any, csharpLegacyUUID bool) (any, error) {
 			}
 			value[key] = converted
 		}
-	case bson.M:
-		for key, nested := range value {
-			converted, err := bsonJSONValue(nested, csharpLegacyUUID)
-			if err != nil {
-				return nil, err
-			}
-			value[key] = converted
-		}
-	case []interface{}:
-		for i, nested := range value {
-			converted, err := bsonJSONValue(nested, csharpLegacyUUID)
-			if err != nil {
-				return nil, err
-			}
-			value[i] = converted
-		}
 	case bson.A:
 		for i, nested := range value {
 			converted, err := bsonJSONValue(nested, csharpLegacyUUID)
@@ -112,16 +94,7 @@ func bsonJSONValue(value any, csharpLegacyUUID bool) (any, error) {
 			}
 			value[i] = converted
 		}
-	case bson.D:
-		result := make(bson.M, len(value))
-		for _, field := range value {
-			converted, err := bsonJSONValue(field.Value, csharpLegacyUUID)
-			if err != nil {
-				return nil, err
-			}
-			result[field.Key] = converted
-		}
-		return result, nil
+
 	}
 	return value, nil
 }

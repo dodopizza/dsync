@@ -74,10 +74,8 @@ func (r documentRules) fields(doc bson.Raw, path string, array bool, primaryKey 
 					return nil, err
 				}
 			}
-			if primaryKey != nil {
-				if r.checkKey == nil && path == "" && slices.Contains(primaryKey, key) || r.checkKey != nil && (key == idField || key != docIDColumn && slices.Contains(primaryKey, key)) {
-					rules.stripNUL = false
-				}
+			if primaryKey != nil && (key == idField || slices.Contains(primaryKey, key) && (r.checkKey == nil || key != docIDColumn)) {
+				rules.stripNUL = false
 			}
 		}
 		v := el.Value()
