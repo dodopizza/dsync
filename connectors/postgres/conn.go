@@ -49,9 +49,10 @@ type PostgresSettings struct {
 	// This disables triggers and rules, useful when replicating data
 	EnableReplicaMode bool
 
-	DocumentMode    bool
-	UpdatedAtColumn string
-	UpdatedAtField  string
+	DocumentMode     bool
+	CSharpLegacyUUID bool
+	UpdatedAtColumn  string
+	UpdatedAtField   string
 }
 
 func init() {
@@ -1142,10 +1143,14 @@ func (c *conn) WriteData(ctx context.Context, r *connect.Request[adiomv1.WriteDa
 
 	operations := make([]postgresWriteOperation, 0, len(r.Msg.GetData()))
 	for i, data := range r.Msg.GetData() {
-		if err := metadata.SourceKeys.checkDocument(data, nil); err != nil {
+		if err := metadata.SourceKeys.checkDocument(data, nil, c.settings.CSharpLegacyUUID); err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("document %d: %w", i, err))
 		}
-		document, err := bsonToMap(c.bsonRegistry, data, c.hasIDColumn[namespace])
+		data, err := stripColumnNUL(data, metadata.PrimaryKey)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("document %d: %w", i, err))
+		}
+		document, err := bsonToMap(c.bsonRegistry, data, c.hasIDColumn[namespace], c.settings.CSharpLegacyUUID)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				slog.Error("Failed to unmarshal BSON document", "index", i, "error", err)
@@ -1166,9 +1171,14 @@ func (c *conn) WriteData(ctx context.Context, r *connect.Request[adiomv1.WriteDa
 }
 
 // fromMongoID extracts the original primary key values from BSON ID
-func fromMongoID(reg *bson.Registry, id []*adiomv1.BsonValue, primaryKeys []string) ([]interface{}, error) {
+func fromMongoID(reg *bson.Registry, id []*adiomv1.BsonValue, primaryKeys []string, csharpLegacyUUID bool) ([]interface{}, error) {
 	if len(id) == 0 {
 		return nil, fmt.Errorf("expected at least one ID value")
+	}
+	for _, part := range id {
+		if _, err := (documentRules{}).value(bson.RawValue{Type: bson.Type(part.GetType()), Value: part.GetData()}, part.GetName()); err != nil {
+			return nil, err
+		}
 	}
 	if len(id) > 1 {
 		parts := make(map[string]*adiomv1.BsonValue, len(id))
@@ -1188,7 +1198,7 @@ func fromMongoID(reg *bson.Registry, id []*adiomv1.BsonValue, primaryKeys []stri
 			if err := rawValue.UnmarshalWithRegistry(reg, &value); err != nil {
 				return nil, err
 			}
-			value, err := bsonValueForPostgres(primaryKey, value)
+			value, err := bsonValueForPostgres(primaryKey, value, csharpLegacyUUID)
 			if err != nil {
 				return nil, err
 			}
@@ -1218,7 +1228,7 @@ func fromMongoID(reg *bson.Registry, id []*adiomv1.BsonValue, primaryKeys []stri
 	}
 
 	// Single key
-	value, err := bsonValueForPostgres(primaryKeys[0], value)
+	value, err := bsonValueForPostgres(primaryKeys[0], value, csharpLegacyUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -1249,13 +1259,13 @@ func deleteKeyColumns(metadata sinkTableMetadata, parts []*adiomv1.BsonValue) ([
 	return keys, nil
 }
 
-func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID bool, updates []*adiomv1.Update) ([]postgresWriteOperation, error) {
+func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID, csharpLegacyUUID bool, updates []*adiomv1.Update) ([]postgresWriteOperation, error) {
 	operations := make([]postgresWriteOperation, 0, len(updates))
 	for i, update := range updates {
 		if update.GetType() == adiomv1.UpdateType_UPDATE_TYPE_UNKNOWN {
 			continue
 		}
-		if err := metadata.SourceKeys.checkUpdate(update); err != nil {
+		if err := metadata.SourceKeys.checkUpdate(update, csharpLegacyUUID); err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: %w", i, err))
 		}
 		keys := metadata.PrimaryKey
@@ -1266,7 +1276,7 @@ func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID b
 				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: %w", i, err))
 			}
 		}
-		pkValues, err := fromMongoID(reg, update.GetId(), keys)
+		pkValues, err := fromMongoID(reg, update.GetId(), keys, csharpLegacyUUID)
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: failed to extract primary key: %w", i, err))
 		}
@@ -1275,7 +1285,11 @@ func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID b
 		}
 		switch update.GetType() {
 		case adiomv1.UpdateType_UPDATE_TYPE_INSERT, adiomv1.UpdateType_UPDATE_TYPE_UPDATE:
-			document, err := bsonToMap(reg, update.GetData(), hasID)
+			data, err := stripColumnNUL(update.GetData(), metadata.PrimaryKey)
+			if err != nil {
+				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: %w", i, err))
+			}
+			document, err := bsonToMap(reg, data, hasID, csharpLegacyUUID)
 			if err != nil {
 				if !errors.Is(err, context.Canceled) {
 					slog.Error("Failed to unmarshal BSON update", "index", i, "error", err)
@@ -1321,7 +1335,7 @@ func (c *conn) WriteUpdates(ctx context.Context, r *connect.Request[adiomv1.Writ
 		}
 	}
 
-	operations, err := planPostgresUpdates(c.bsonRegistry, metadata, c.hasIDColumn[namespace], r.Msg.GetUpdates())
+	operations, err := planPostgresUpdates(c.bsonRegistry, metadata, c.hasIDColumn[namespace], c.settings.CSharpLegacyUUID, r.Msg.GetUpdates())
 	if err != nil {
 		return nil, err
 	}

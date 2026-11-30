@@ -209,7 +209,9 @@ COMMENT ON COLUMN public.items._id IS 'dsync-key:uuid-n-string';
 COMMENT ON COLUMN public.items.tenant IS 'dsync-key:string';
 ```
 
-`uuid-n-string` accepts only a BSON string of 32 lowercase hexadecimal digits and stores it as PostgreSQL `uuid`. `string` requires PostgreSQL `text` with a deterministic collation. Neither accepts embedded NUL. The witness returns the original BSON strings. Snapshot writes reject missing or repeated key fields. CDC requires the complete named tuple; for inserts and updates it must equal the post-image. An additional unique constraint can enforce a business rule without changing the conflict target: a collision then fails rather than overwriting another source row.
+`uuid-n-string` accepts a BSON string of 32 lowercase hexadecimal digits and stores it as PostgreSQL `uuid`. With the destination flag `--csharp-legacy-uuid`, it also accepts BSON binary subtype 3 and uses C# legacy byte order. `string` requires PostgreSQL `text` with a deterministic collation. Neither accepts embedded NUL. The witness returns BSON strings, so do not use it to reconcile binary UUID keys. Snapshot writes reject missing or repeated key fields. CDC requires the complete named tuple; for inserts and updates it must equal the post-image. An additional unique constraint can enforce a business rule without changing the conflict target: a collision then fails rather than overwriting another source row.
+
+In column mode, nested subtype 4 UUIDs become lowercase UUID strings in jsonb. With `--csharp-legacy-uuid`, nested and top-level subtype 3 UUIDs use C# legacy byte order; without it, top-level subtype 3 UUIDs are rejected. Column mode removes U+0000 from text and nested jsonb strings, but rejects it in primary-key values.
 
 These declarations affect keys, not the format of payloads returned by the PostgreSQL source. If ordinary column-mode reads return different BSON types, `verify --once` is not a semantic comparison. After stopping writers, compare both key sets and all mapped application fields before cutover. A clean delete pass alone does not verify payloads.
 

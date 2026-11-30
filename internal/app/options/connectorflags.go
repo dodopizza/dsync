@@ -459,7 +459,8 @@ func GetRegisteredConnectors() []RegisteredConnector {
 				return strings.HasPrefix(s, "postgres://") || strings.HasPrefix(s, "postgresql://")
 			},
 			Create: func(args []string, as AdditionalSettings) (adiomv1connect.ConnectorServiceHandler, []string, error) {
-				return CreateHelper("Postgres", postgresUsage, connectorsv1.PostgresFlagsCommandFlags(), func(c *cli.Context, args []string, _ AdditionalSettings) (adiomv1connect.ConnectorServiceHandler, error) {
+				flags := append(connectorsv1.PostgresFlagsCommandFlags(), &cli.BoolFlag{Name: "csharp-legacy-uuid", Usage: "Destination column mode: decode BSON UUID subtype 3 using C# legacy byte order."})
+				return CreateHelper("Postgres", postgresUsage, flags, func(c *cli.Context, args []string, _ AdditionalSettings) (adiomv1connect.ConnectorServiceHandler, error) {
 					if err := RejectConnectionStringValues(c); err != nil {
 						return nil, err
 					}
@@ -470,7 +471,9 @@ func GetRegisteredConnectors() []RegisteredConnector {
 					if err := validatePostgresFlags(flags); err != nil {
 						return nil, err
 					}
-					return postgres.NewConn(c.Context, postgresSettingsFromFlags(flags, args[0]))
+					settings := postgresSettingsFromFlags(flags, args[0])
+					settings.CSharpLegacyUUID = c.Bool("csharp-legacy-uuid")
+					return postgres.NewConn(c.Context, settings)
 				})(args, as)
 			},
 		},

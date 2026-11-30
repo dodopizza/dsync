@@ -75,7 +75,7 @@ func TestColumnModeUpdateWindowForOneIDKeepsOrderKindsAndOverwritesTheKeyFromThe
 	}
 	metadata := replayMetadata()
 
-	ops, err := planPostgresUpdates(NewBSONRegistry(), metadata, false, append(updates, updates...))
+	ops, err := planPostgresUpdates(NewBSONRegistry(), metadata, false, false, append(updates, updates...))
 
 	require.NoError(t, err)
 	require.Len(t, ops, 8)
@@ -95,7 +95,7 @@ func TestColumnModeDeleteKeepsTheSourceShard(t *testing.T) {
 	meta := sinkTableMetadata{PrimaryKey: []string{"_id"}, Columns: []sinkColumnMetadata{{Name: "_id"}, {Name: "tenant", Nullable: true}}}
 	id := idPart(t, "_id", "same-id")
 	for _, shard := range []any{"west", nil} {
-		ops, err := planPostgresUpdates(NewBSONRegistry(), meta, true, []*adiomv1.Update{deleteUpdate(idPart(t, "tenant", shard), id)})
+		ops, err := planPostgresUpdates(NewBSONRegistry(), meta, true, false, []*adiomv1.Update{deleteUpdate(idPart(t, "tenant", shard), id)})
 		require.NoError(t, err)
 		require.Len(t, ops, 1)
 		assert.Equal(t, []any{"same-id", shard}, ops[0].values)
@@ -104,7 +104,7 @@ func TestColumnModeDeleteKeepsTheSourceShard(t *testing.T) {
 	for _, parts := range [][]*adiomv1.BsonValue{
 		{id, idPart(t, "unknown", "west")}, {id, id}, {idPart(t, "tenant", "west")}, {id, idPart(t, "", "west")},
 	} {
-		_, err := planPostgresUpdates(NewBSONRegistry(), meta, true, []*adiomv1.Update{deleteUpdate(parts...)})
+		_, err := planPostgresUpdates(NewBSONRegistry(), meta, true, false, []*adiomv1.Update{deleteUpdate(parts...)})
 		require.Error(t, err)
 	}
 }

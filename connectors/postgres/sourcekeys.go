@@ -7,6 +7,7 @@ import (
 
 	adiomv1 "github.com/adiom-data/dsync/gen/adiom/v1"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -45,7 +46,20 @@ func (keys sourceKeyFormats) checkPrimaryKey(primary []string) error {
 	return nil
 }
 
-func (keys sourceKeyFormats) stringValue(name string, value bson.RawValue) (string, error) {
+func (keys sourceKeyFormats) stringValue(name string, value bson.RawValue, csharpLegacyUUID bool) (string, error) {
+	if csharpLegacyUUID && keys[name] == "uuid-n-string" && value.Type == bson.TypeBinary {
+		var binary bson.Binary
+		if err := value.Unmarshal(&binary); err != nil {
+			return "", err
+		}
+		if binary.Subtype == bson.TypeBinaryUUIDOld {
+			converted, err := bsonValueForPostgres(name, binary, true)
+			if err != nil {
+				return "", err
+			}
+			return strings.ReplaceAll(converted.(pgtype.UUID).String(), "-", ""), nil
+		}
+	}
 	if value.Type != bson.TypeString {
 		return "", fmt.Errorf("source key column %q needs a BSON string", name)
 	}
@@ -60,7 +74,7 @@ func (keys sourceKeyFormats) stringValue(name string, value bson.RawValue) (stri
 	return text, nil
 }
 
-func (keys sourceKeyFormats) checkDocument(raw bson.Raw, parts map[string]string) error {
+func (keys sourceKeyFormats) checkDocument(raw bson.Raw, parts map[string]string, csharpLegacyUUID bool) error {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -77,7 +91,7 @@ func (keys sourceKeyFormats) checkDocument(raw bson.Raw, parts map[string]string
 		if seen[name] {
 			return fmt.Errorf("source key column %q repeated in document", name)
 		}
-		text, err := keys.stringValue(name, elem.Value())
+		text, err := keys.stringValue(name, elem.Value(), csharpLegacyUUID)
 		if err != nil {
 			return err
 		}
@@ -92,17 +106,17 @@ func (keys sourceKeyFormats) checkDocument(raw bson.Raw, parts map[string]string
 	return nil
 }
 
-func (keys sourceKeyFormats) checkUpdate(u *adiomv1.Update) error {
+func (keys sourceKeyFormats) checkUpdate(u *adiomv1.Update, csharpLegacyUUID bool) error {
 	if len(keys) == 0 {
 		return nil
 	}
 	parts := make(map[string]string, len(keys))
 	for _, part := range u.GetId() {
 		name := part.GetName()
-		if _, present := parts[name]; present || keys[name] == "" || part.GetType() != uint32(bson.TypeString) {
+		if _, present := parts[name]; present || keys[name] == "" {
 			return fmt.Errorf("unexpected or repeated source key part %q", name)
 		}
-		text, err := keys.stringValue(name, bson.RawValue{Type: bson.TypeString, Value: part.GetData()})
+		text, err := keys.stringValue(name, bson.RawValue{Type: bson.Type(part.GetType()), Value: part.GetData()}, csharpLegacyUUID)
 		if err != nil {
 			return err
 		}
@@ -114,7 +128,7 @@ func (keys sourceKeyFormats) checkUpdate(u *adiomv1.Update) error {
 	if u.GetType() == adiomv1.UpdateType_UPDATE_TYPE_DELETE {
 		return nil
 	}
-	return keys.checkDocument(u.GetData(), parts)
+	return keys.checkDocument(u.GetData(), parts, csharpLegacyUUID)
 }
 
 func (keys sourceKeyFormats) scanQuery(table string, primary, fields []string) (string, error) {

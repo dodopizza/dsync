@@ -1,13 +1,92 @@
 package postgres
 
 import (
+	"encoding/json"
 	"net/netip"
 	"reflect"
 	"testing"
 
+	adiomv1 "github.com/adiom-data/dsync/gen/adiom/v1"
 	"github.com/jackc/pgx/v5/pgtype"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+func TestColumnModeUUIDAndNUL(t *testing.T) {
+	bytes := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	legacy := bson.Binary{Subtype: bson.TypeBinaryUUIDOld, Data: bytes}
+	standard := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: bytes}
+	doc, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: legacy},
+		{Key: "name", Value: "a\x00b"},
+		{Key: "payload", Value: bson.D{{Key: "uuid", Value: standard}, {Key: "legacy", Value: bson.A{legacy, "x\x00y"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clean, err := stripColumnNUL(doc, []string{"_id"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := bsonToMap(NewBSONRegistry(), clean, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["name"] != "ab" {
+		t.Fatalf("name = %#v", got["name"])
+	}
+	if got["_id"].(pgtype.UUID).String() != "03020100-0504-0706-0809-0a0b0c0d0e0f" {
+		t.Fatalf("ID = %#v", got["_id"])
+	}
+	payload, err := json.Marshal(got["payload"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(payload) != `{"legacy":["03020100-0504-0706-0809-0a0b0c0d0e0f","xy"],"uuid":"00010203-0405-0607-0809-0a0b0c0d0e0f"}` {
+		t.Fatalf("payload = %s", payload)
+	}
+	if _, err := bsonToMap(NewBSONRegistry(), clean, true, false); err == nil {
+		t.Fatal("legacy UUID accepted without flag")
+	}
+	keys := sourceKeyFormats{"_id": "uuid-n-string"}
+	if err := keys.checkDocument(doc, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := keys.checkDocument(doc, nil, false); err == nil {
+		t.Fatal("legacy key accepted without flag")
+	}
+	for _, key := range []string{"_id", "tenant"} {
+		bad, err := bson.Marshal(bson.D{{Key: key, Value: "a\x00b"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stripColumnNUL(bad, []string{key}); err == nil {
+			t.Fatalf("NUL in key %q accepted", key)
+		}
+	}
+}
+
+func TestColumnModeCDCKeyConversion(t *testing.T) {
+	legacy := bson.Binary{Subtype: bson.TypeBinaryUUIDOld, Data: []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}}
+	typ, data, err := bson.MarshalValue(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := []*adiomv1.BsonValue{{Type: uint32(typ), Data: data}}
+	values, err := fromMongoID(NewBSONRegistry(), id, []string{"_id"}, true)
+	if err != nil || values[0].(pgtype.UUID).String() != "03020100-0504-0706-0809-0a0b0c0d0e0f" {
+		t.Fatalf("values = %#v, error = %v", values, err)
+	}
+	if _, err := fromMongoID(NewBSONRegistry(), id, []string{"_id"}, false); err == nil {
+		t.Fatal("legacy UUID accepted without flag")
+	}
+	typ, data, err = bson.MarshalValue(bson.D{{Key: "nested", Value: "x\x00y"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fromMongoID(NewBSONRegistry(), []*adiomv1.BsonValue{{Type: uint32(typ), Data: data}}, []string{"_id"}, true); err == nil {
+		t.Fatal("NUL in nested primary key accepted")
+	}
+}
 
 func TestBSONToMapConvertsBinaryValues(t *testing.T) {
 	uuidBytes := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
@@ -19,7 +98,7 @@ func TestBSONToMapConvertsBinaryValues(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := bsonToMap(NewBSONRegistry(), doc, false)
+	got, err := bsonToMap(NewBSONRegistry(), doc, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +123,7 @@ func TestBSONToMapRejectsLegacyUUID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := bsonToMap(NewBSONRegistry(), doc, false); err == nil {
+	if _, err := bsonToMap(NewBSONRegistry(), doc, false, false); err == nil {
 		t.Fatal("expected legacy UUID subtype to be rejected")
 	}
 }
@@ -55,7 +134,7 @@ func TestBSONToMapPreservesIDForDestinationColumn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := bsonToMap(NewBSONRegistry(), doc, true)
+	got, err := bsonToMap(NewBSONRegistry(), doc, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -36,6 +36,14 @@ func prepareDoc(doc bson.Raw, primaryKey []string) (bson.Raw, error) {
 	return doc, nil
 }
 
+func stripColumnNUL(data []byte, primaryKey []string) ([]byte, error) {
+	replacement, err := (documentRules{stripNUL: true}).fields(data, "", false, primaryKey)
+	if replacement != nil || err != nil {
+		return replacement, err
+	}
+	return data, nil
+}
+
 func (r documentRules) fields(doc bson.Raw, path string, array bool, primaryKey []string) ([]byte, error) {
 	elements, err := doc.Elements()
 	if err != nil {
@@ -61,11 +69,15 @@ func (r documentRules) fields(doc bson.Raw, path string, array bool, primaryKey 
 				return nil, fmt.Errorf("duplicate field %q", child)
 			}
 			seen[key] = struct{}{}
-			if err := r.checkKey(child, key); err != nil {
-				return nil, err
+			if r.checkKey != nil {
+				if err := r.checkKey(child, key); err != nil {
+					return nil, err
+				}
 			}
-			if primaryKey != nil && (key == idField || key != docIDColumn && slices.Contains(primaryKey, key)) {
-				rules.stripNUL = false
+			if primaryKey != nil {
+				if r.checkKey == nil && path == "" && slices.Contains(primaryKey, key) || r.checkKey != nil && (key == idField || key != docIDColumn && slices.Contains(primaryKey, key)) {
+					rules.stripNUL = false
+				}
 			}
 		}
 		v := el.Value()
