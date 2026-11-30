@@ -91,6 +91,24 @@ func TestColumnModeUpdateWindowForOneIDKeepsOrderKindsAndOverwritesTheKeyFromThe
 	assert.Len(t, ops[6].values, 1)
 }
 
+func TestColumnModeDeleteKeepsTheSourceShard(t *testing.T) {
+	meta := sinkTableMetadata{PrimaryKey: []string{"_id"}, Columns: []sinkColumnMetadata{{Name: "_id"}, {Name: "tenant", Nullable: true}}}
+	id := idPart(t, "_id", "same-id")
+	for _, shard := range []any{"west", nil} {
+		ops, err := planPostgresUpdates(NewBSONRegistry(), meta, true, []*adiomv1.Update{deleteUpdate(idPart(t, "tenant", shard), id)})
+		require.NoError(t, err)
+		require.Len(t, ops, 1)
+		assert.Equal(t, []any{"same-id", shard}, ops[0].values)
+		assert.Contains(t, ops[0].query("public.items", meta.PrimaryKey), `"tenant"`)
+	}
+	for _, parts := range [][]*adiomv1.BsonValue{
+		{id, idPart(t, "unknown", "west")}, {id, id}, {idPart(t, "tenant", "west")}, {id, idPart(t, "", "west")},
+	} {
+		_, err := planPostgresUpdates(NewBSONRegistry(), meta, true, []*adiomv1.Update{deleteUpdate(parts...)})
+		require.Error(t, err)
+	}
+}
+
 func replayDoc(t *testing.T, version string, extra ...bson.E) []byte {
 	t.Helper()
 	return rawDoc(t, append(bson.D{{Key: "_id", Value: int32(1)}, {Key: "Region", Value: "eu"}, {Key: "n", Value: version}}, extra...))

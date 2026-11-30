@@ -200,20 +200,23 @@ type columnRow struct {
 }
 
 type sinkColumnMetadata struct {
-	TableSchema        string
-	TableName          string
-	Name               string
-	DatabaseType       string
-	Nullable           bool
-	HasDefault         bool
-	Generated          bool
-	Identity           bool
-	IdentityGeneration string
+	TableSchema               string
+	TableName                 string
+	Name                      string
+	DatabaseType              string
+	Nullable                  bool
+	HasDefault                bool
+	Generated                 bool
+	Identity                  bool
+	IdentityGeneration        string
+	ColumnComment             string
+	NondeterministicCollation bool
 }
 
 type sinkTableMetadata struct {
 	Columns    []sinkColumnMetadata
 	PrimaryKey []string
+	SourceKeys sourceKeyFormats
 }
 
 func getPrimaryKey(primaryKeys []string, data map[string]interface{}) []interface{} {
@@ -290,8 +293,15 @@ func getSinkTableMetadata(ctx context.Context, c *pgxpool.Pool, pkeys map[string
 		       column_default IS NOT NULL AS has_default,
 		       is_generated <> 'NEVER' AS generated,
 		       is_identity = 'YES' AS identity,
-		       COALESCE(identity_generation, '') AS identity_generation
+		       COALESCE(identity_generation, '') AS identity_generation,
+		       COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), '') AS column_comment,
+		       COALESCE(NOT coll.collisdeterministic, false) AS nondeterministic_collation
 		FROM information_schema.columns
+		JOIN pg_catalog.pg_namespace n ON n.nspname = table_schema
+		JOIN pg_catalog.pg_class r ON r.relnamespace = n.oid AND r.relname = table_name
+		JOIN pg_catalog.pg_attribute a ON a.attrelid = COALESCE(pg_catalog.pg_partition_root(r.oid), r.oid)
+		  AND a.attname = column_name AND NOT a.attisdropped
+		LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation
 		WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
 		ORDER BY table_schema, table_name, ordinal_position`)
 	if err != nil {
@@ -926,6 +936,14 @@ func (c *conn) sinkTable(namespace string) (sinkTableMetadata, error) {
 	if len(metadata.PrimaryKey) == 0 {
 		return sinkTableMetadata{}, fmt.Errorf("no primary key found for namespace %s", namespace)
 	}
+	for _, col := range metadata.Columns {
+		if err := metadata.SourceKeys.add(col.Name, col.DatabaseType, col.ColumnComment, col.NondeterministicCollation); err != nil {
+			return sinkTableMetadata{}, shapeError(namespace, "%v", err)
+		}
+	}
+	if err := metadata.SourceKeys.checkPrimaryKey(metadata.PrimaryKey); err != nil {
+		return sinkTableMetadata{}, shapeError(namespace, "%v", err)
+	}
 	return metadata, nil
 }
 
@@ -1062,17 +1080,21 @@ func buildUpsertQuery(namespace string, pkeys, columns, defaultColumns []string,
 	)
 }
 
-func buildDeleteQuery(namespace string, pkeys []string) string {
-	whereClauses := make([]string, 0, len(pkeys))
-	for i, pk := range pkeys {
-		whereClauses = append(whereClauses, fmt.Sprintf("%s = $%d", pgx.Identifier([]string{pk}).Sanitize(), i+1))
+func buildDeleteQuery(namespace string, columns []string, values []any) string {
+	where := make([]string, len(columns))
+	for i, name := range columns {
+		op := "="
+		if values[i] == nil {
+			op = "IS NOT DISTINCT FROM"
+		}
+		where[i] = fmt.Sprintf("%s %s $%d", pgx.Identifier{name}.Sanitize(), op, i+1)
 	}
-	return fmt.Sprintf("DELETE FROM %s WHERE %s", SanitizeNamespace(namespace), strings.Join(whereClauses, " AND "))
+	return fmt.Sprintf("DELETE FROM %s WHERE %s", SanitizeNamespace(namespace), strings.Join(where, " AND "))
 }
 
 func (o postgresWriteOperation) query(namespace string, pkeys []string) string {
 	if o.delete {
-		return buildDeleteQuery(namespace, pkeys)
+		return buildDeleteQuery(namespace, o.columns, o.values)
 	}
 	return buildUpsertQuery(namespace, pkeys, o.columns, o.defaultColumns, o.overrideIdentity)
 }
@@ -1120,6 +1142,9 @@ func (c *conn) WriteData(ctx context.Context, r *connect.Request[adiomv1.WriteDa
 
 	operations := make([]postgresWriteOperation, 0, len(r.Msg.GetData()))
 	for i, data := range r.Msg.GetData() {
+		if err := metadata.SourceKeys.checkDocument(data, nil); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("document %d: %w", i, err))
+		}
 		document, err := bsonToMap(c.bsonRegistry, data, c.hasIDColumn[namespace])
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
@@ -1200,18 +1225,53 @@ func fromMongoID(reg *bson.Registry, id []*adiomv1.BsonValue, primaryKeys []stri
 	return []interface{}{value}, nil
 }
 
+func deleteKeyColumns(metadata sinkTableMetadata, parts []*adiomv1.BsonValue) ([]string, error) {
+	keys := metadata.PrimaryKey
+	if !slices.Contains(keys, idField) || (len(parts) == 1 && parts[0].GetName() == "") {
+		return keys, nil
+	}
+	seen := make(map[string]bool, len(parts))
+	for _, part := range parts {
+		name := part.GetName()
+		if name == "" || seen[name] || !slices.ContainsFunc(metadata.Columns, func(c sinkColumnMetadata) bool { return c.Name == name }) {
+			return nil, fmt.Errorf("invalid or repeated delete key column %q", name)
+		}
+		seen[name] = true
+		if !slices.Contains(metadata.PrimaryKey, name) {
+			keys = append(slices.Clip(keys), name)
+		}
+	}
+	for _, name := range metadata.PrimaryKey {
+		if !seen[name] {
+			return nil, fmt.Errorf("delete key is missing primary key column %q", name)
+		}
+	}
+	return keys, nil
+}
+
 func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID bool, updates []*adiomv1.Update) ([]postgresWriteOperation, error) {
 	operations := make([]postgresWriteOperation, 0, len(updates))
 	for i, update := range updates {
 		if update.GetType() == adiomv1.UpdateType_UPDATE_TYPE_UNKNOWN {
 			continue
 		}
-		pkValues, err := fromMongoID(reg, update.GetId(), metadata.PrimaryKey)
+		if err := metadata.SourceKeys.checkUpdate(update); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: %w", i, err))
+		}
+		keys := metadata.PrimaryKey
+		if update.GetType() == adiomv1.UpdateType_UPDATE_TYPE_DELETE {
+			var err error
+			keys, err = deleteKeyColumns(metadata, update.GetId())
+			if err != nil {
+				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: %w", i, err))
+			}
+		}
+		pkValues, err := fromMongoID(reg, update.GetId(), keys)
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: failed to extract primary key: %w", i, err))
 		}
-		if len(pkValues) != len(metadata.PrimaryKey) {
-			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: primary key length mismatch: expected %d, got %d", i, len(metadata.PrimaryKey), len(pkValues)))
+		if len(pkValues) != len(keys) {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: primary key length mismatch: expected %d, got %d", i, len(keys), len(pkValues)))
 		}
 		switch update.GetType() {
 		case adiomv1.UpdateType_UPDATE_TYPE_INSERT, adiomv1.UpdateType_UPDATE_TYPE_UPDATE:
@@ -1231,7 +1291,7 @@ func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID b
 			}
 			operations = append(operations, operation)
 		case adiomv1.UpdateType_UPDATE_TYPE_DELETE:
-			operations = append(operations, postgresWriteOperation{delete: true, values: pkValues, requestIndex: i})
+			operations = append(operations, postgresWriteOperation{delete: true, columns: keys, values: pkValues, requestIndex: i})
 		default:
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: unsupported update type: %v", i, update.GetType()))
 		}
