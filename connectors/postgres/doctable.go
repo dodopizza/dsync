@@ -20,8 +20,9 @@ const (
 	COALESCE(NOT i.indimmediate, false), COALESCE(con.conname, ''),
 	COALESCE((SELECT pg_catalog.col_description(r.attrelid, r.attnum) FROM pg_catalog.pg_attribute r
 		WHERE r.attrelid = COALESCE(pg_catalog.pg_partition_root(a.attrelid), a.attrelid) AND r.attname = a.attname AND NOT r.attisdropped), ''),
-	a.atttypmod <> -1
+	a.atttypmod <> -1, COALESCE(NOT coll.collisdeterministic, false)
 FROM pg_catalog.pg_attribute a
+LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation
 LEFT JOIN pg_catalog.pg_index i ON i.indrelid = a.attrelid AND i.indisprimary
 LEFT JOIN pg_catalog.pg_constraint con ON con.conindid = i.indexrelid AND con.contype = 'p'
 WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped
@@ -46,15 +47,16 @@ type docTable struct {
 }
 
 type catalogColumn struct {
-	Name       string
-	Type       string
-	Generated  bool
-	Identity   string
-	KeyOrder   int
-	Deferrable bool
-	Constraint string
-	Comment    string
-	Modifier   bool
+	Name                      string
+	Type                      string
+	Generated                 bool
+	Identity                  string
+	KeyOrder                  int
+	Deferrable                bool
+	Constraint                string
+	Comment                   string
+	Modifier                  bool
+	NondeterministicCollation bool
 }
 
 func (c catalogColumn) unwritable() bool {
@@ -101,25 +103,33 @@ func shapeDocTable(namespace string, columns []catalogColumn, primaryKey []strin
 }
 
 func loadDocTable(ctx context.Context, c *pgxpool.Pool, namespace string) (docTable, error) {
+	columns, err := loadTableColumns(ctx, c, namespace)
+	if err != nil {
+		return docTable{}, err
+	}
+	return shapeDocTable(namespace, columns, primaryKeyOf(columns))
+}
+
+func loadTableColumns(ctx context.Context, c *pgxpool.Pool, namespace string) ([]catalogColumn, error) {
 	if parts := strings.Split(namespace, "."); len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return docTable{}, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("document mode needs a schema.table namespace"))
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("document mode needs a schema.table namespace"))
 	}
 	rows, err := c.Query(ctx, docColumnsSQL, SanitizeNamespace(namespace))
 	if err != nil {
-		return docTable{}, toConnectError(err)
+		return nil, toConnectError(err)
 	}
 	columns, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (catalogColumn, error) {
 		var col catalogColumn
-		err := row.Scan(&col.Name, &col.Type, &col.Generated, &col.Identity, &col.KeyOrder, &col.Deferrable, &col.Constraint, &col.Comment, &col.Modifier)
+		err := row.Scan(&col.Name, &col.Type, &col.Generated, &col.Identity, &col.KeyOrder, &col.Deferrable, &col.Constraint, &col.Comment, &col.Modifier, &col.NondeterministicCollation)
 		return col, err
 	})
 	if err != nil {
-		return docTable{}, toConnectError(err)
+		return nil, toConnectError(err)
 	}
 	if len(columns) == 0 {
-		return docTable{}, shapeError(namespace, "does not exist")
+		return nil, shapeError(namespace, "does not exist")
 	}
-	return shapeDocTable(namespace, columns, primaryKeyOf(columns))
+	return columns, nil
 }
 
 func constraintOf(columns []catalogColumn) string {

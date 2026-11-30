@@ -59,11 +59,33 @@ func (l *KeyLister) ScanKeys(ctx context.Context, ns iface.Namespace, keyFields 
 	if err := l.claimTable(ns); err != nil {
 		return err
 	}
-	shape, err := loadDocTable(ctx, l.pool, table)
+	columns, err := loadTableColumns(ctx, l.pool, table)
 	if err != nil {
 		return err
 	}
-	if err := checkKeyShape(table, shape.PrimaryKey, keyFields); err != nil {
+	primary := primaryKeyOf(columns)
+	var keys sourceKeyFormats
+	for _, col := range columns {
+		if err := keys.add(col.Name, col.Type, col.Comment, col.NondeterministicCollation); err != nil {
+			return shapeError(table, "%v", err)
+		}
+	}
+	if len(keys) != 0 {
+		query, err := keys.scanQuery(table, primary, keyFields)
+		if err != nil {
+			return shapeError(table, "%v", err)
+		}
+		rows, err := l.pool.Query(ctx, query)
+		if err != nil {
+			return toConnectError(err)
+		}
+		defer rows.Close()
+		return emitTuplePages(rows, pageSize, scanSourceStrings, emit)
+	}
+	if _, err := shapeDocTable(table, columns, primary); err != nil {
+		return err
+	}
+	if err := checkKeyShape(table, primary, keyFields); err != nil {
 		return err
 	}
 	query, args := keyQuery(table, keyFields)
@@ -139,13 +161,19 @@ func keyTuple(idText, keyText string, fieldCount int) ([]bson.RawValue, error) {
 }
 
 func emitKeyPages(rows keyRows, fieldCount, pageSize int, emit func([][]bson.RawValue) error) error {
+	return emitTuplePages(rows, pageSize, func(row keyRows) ([]bson.RawValue, error) {
+		var idText, keyText string
+		if err := row.Scan(&idText, &keyText); err != nil {
+			return nil, toConnectError(err)
+		}
+		return keyTuple(idText, keyText, fieldCount)
+	}, emit)
+}
+
+func emitTuplePages(rows keyRows, pageSize int, scan func(keyRows) ([]bson.RawValue, error), emit func([][]bson.RawValue) error) error {
 	page := make([][]bson.RawValue, 0, pageSize)
 	for rows.Next() {
-		var idText, keyText string
-		if err := rows.Scan(&idText, &keyText); err != nil {
-			return toConnectError(err)
-		}
-		tuple, err := keyTuple(idText, keyText, fieldCount)
+		tuple, err := scan(rows)
 		if err != nil {
 			return err
 		}
