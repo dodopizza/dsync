@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -107,6 +108,22 @@ func TestColumnModeDeleteKeepsTheSourceShard(t *testing.T) {
 		_, err := planPostgresUpdates(NewBSONRegistry(), meta, true, false, []*adiomv1.Update{deleteUpdate(parts...)})
 		require.Error(t, err)
 	}
+}
+
+func TestColumnModeDeleteMatchesMissingAndNullJSONBShard(t *testing.T) {
+	meta := sinkTableMetadata{
+		PrimaryKey: []string{"_id"},
+		Columns:    []sinkColumnMetadata{{Name: "_id", DatabaseType: "text"}, {Name: "tenant", DatabaseType: "jsonb", Nullable: true}},
+	}
+	missing, err := planPostgresUpsert(meta, map[string]any{"_id": "row"}, 0)
+	require.NoError(t, err)
+	require.Nil(t, missing.values[1])
+	update := deleteUpdate(idPart(t, "_id", "row"), idPart(t, "tenant", nil))
+	ops, err := planPostgresUpdates(NewBSONRegistry(), meta, true, false, []*adiomv1.Update{update})
+	require.NoError(t, err)
+	require.Len(t, ops, 1)
+	require.Equal(t, `DELETE FROM "public"."items" WHERE "_id" = $1 AND ("tenant" IS NULL OR "tenant" = $2)`, ops[0].query("public.items", meta.PrimaryKey))
+	require.Equal(t, "null", string(ops[0].values[1].(json.RawMessage)))
 }
 
 func replayDoc(t *testing.T, version string, extra ...bson.E) []byte {

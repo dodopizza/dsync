@@ -1107,7 +1107,11 @@ func buildDeleteQuery(namespace string, columns []string, values []any) string {
 		if values[i] == nil {
 			op = "IS NOT DISTINCT FROM"
 		}
-		where[i] = fmt.Sprintf("%s %s $%d", pgx.Identifier{name}.Sanitize(), op, i+1)
+		column := pgx.Identifier{name}.Sanitize()
+		where[i] = fmt.Sprintf("%s %s $%d", column, op, i+1)
+		if raw, ok := values[i].(json.RawMessage); ok && string(raw) == "null" {
+			where[i] = fmt.Sprintf("(%s IS NULL OR %s)", column, where[i])
+		}
 	}
 	return fmt.Sprintf("DELETE FROM %s WHERE %s", SanitizeNamespace(namespace), strings.Join(where, " AND "))
 }
