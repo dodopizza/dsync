@@ -20,7 +20,7 @@ func (keys *sourceKeyFormats) add(name, typ, comment string, nondeterministicCol
 	if nondeterministicCollation {
 		return fmt.Errorf("source key column %q requires a deterministic collation", name)
 	}
-	if strings.Contains(name, ".") || !(format == "uuid-n-string" && typ == "uuid" || format == "string" && typ == "text") {
+	if strings.Contains(name, ".") || !((format == "uuid-n-string" || format == "csharp-legacy-uuid") && typ == "uuid" || (format == "string" || format == "objectid" || format == "objectid-or-string") && typ == "text") {
 		return fmt.Errorf("unsupported source key declaration for column %q", name)
 	}
 	if *keys == nil {
@@ -45,7 +45,36 @@ func (keys sourceKeyFormats) checkPrimaryKey(primary []string) error {
 	return nil
 }
 
-func (keys sourceKeyFormats) stringValue(name string, value bson.RawValue) (string, error) {
+func (keys sourceKeyFormats) postgresValue(name string, value any) any {
+	if oid, ok := value.(bson.ObjectID); ok && (keys[name] == "objectid" || keys[name] == "objectid-or-string") {
+		return oid.Hex()
+	}
+	return value
+}
+
+func (keys sourceKeyFormats) stringValue(name string, value bson.RawValue, csharpLegacyUUID bool) (string, error) {
+	if keys[name] == "csharp-legacy-uuid" {
+		if !csharpLegacyUUID || value.Type != bson.TypeBinary {
+			return "", fmt.Errorf("source key column %q requires a C# legacy UUID and --csharp-legacy-uuid", name)
+		}
+		subtype, data, ok := value.BinaryOK()
+		if !ok || subtype != bson.TypeBinaryUUIDOld || len(data) != uuidByteLength || len(value.Value) != 5+uuidByteLength {
+			return "", fmt.Errorf("invalid C# legacy UUID in source key column %q", name)
+		}
+		return string(data), nil
+	}
+	if keys[name] == "objectid" {
+		oid, ok := value.ObjectIDOK()
+		if !ok || len(value.Value) != len(oid) {
+			return "", fmt.Errorf("source key column %q needs a BSON ObjectId", name)
+		}
+		return oid.Hex(), nil
+	}
+	if keys[name] == "objectid-or-string" {
+		if oid, ok := value.ObjectIDOK(); ok && len(value.Value) == len(oid) {
+			return oid.Hex(), nil
+		}
+	}
 	if value.Type != bson.TypeString {
 		return "", fmt.Errorf("source key column %q needs a BSON string", name)
 	}
@@ -57,10 +86,13 @@ func (keys sourceKeyFormats) stringValue(name string, value bson.RawValue) (stri
 	if keys[name] == "uuid-n-string" && (len(text) != 32 || strings.Trim(text, "0123456789abcdef") != "") {
 		return "", fmt.Errorf("source key column %q needs a lowercase compact UUID", name)
 	}
+	if keys[name] == "objectid-or-string" && len(text) == 24 && strings.Trim(text, "0123456789abcdef") == "" {
+		return "", fmt.Errorf("source key column %q has a string that looks like an ObjectId", name)
+	}
 	return text, nil
 }
 
-func (keys sourceKeyFormats) checkDocument(raw bson.Raw, parts map[string]string) error {
+func (keys sourceKeyFormats) checkDocument(raw bson.Raw, parts map[string]string, csharpLegacyUUID bool) error {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -77,7 +109,7 @@ func (keys sourceKeyFormats) checkDocument(raw bson.Raw, parts map[string]string
 		if seen[name] {
 			return fmt.Errorf("source key column %q repeated in document", name)
 		}
-		text, err := keys.stringValue(name, elem.Value())
+		text, err := keys.stringValue(name, elem.Value(), csharpLegacyUUID)
 		if err != nil {
 			return err
 		}
@@ -92,17 +124,17 @@ func (keys sourceKeyFormats) checkDocument(raw bson.Raw, parts map[string]string
 	return nil
 }
 
-func (keys sourceKeyFormats) checkUpdate(u *adiomv1.Update) error {
+func (keys sourceKeyFormats) checkUpdate(u *adiomv1.Update, csharpLegacyUUID bool) error {
 	if len(keys) == 0 {
 		return nil
 	}
 	parts := make(map[string]string, len(keys))
 	for _, part := range u.GetId() {
 		name := part.GetName()
-		if _, present := parts[name]; present || keys[name] == "" || part.GetType() != uint32(bson.TypeString) {
+		if _, present := parts[name]; present || keys[name] == "" || part.GetType() > 255 {
 			return fmt.Errorf("unexpected or repeated source key part %q", name)
 		}
-		text, err := keys.stringValue(name, bson.RawValue{Type: bson.TypeString, Value: part.GetData()})
+		text, err := keys.stringValue(name, bson.RawValue{Type: bson.Type(part.GetType()), Value: part.GetData()}, csharpLegacyUUID)
 		if err != nil {
 			return err
 		}
@@ -114,7 +146,7 @@ func (keys sourceKeyFormats) checkUpdate(u *adiomv1.Update) error {
 	if u.GetType() == adiomv1.UpdateType_UPDATE_TYPE_DELETE {
 		return nil
 	}
-	return keys.checkDocument(u.GetData(), parts)
+	return keys.checkDocument(u.GetData(), parts, csharpLegacyUUID)
 }
 
 func (keys sourceKeyFormats) scanQuery(table string, primary, fields []string) (string, error) {
@@ -130,9 +162,18 @@ func (keys sourceKeyFormats) scanQuery(table string, primary, fields []string) (
 		if keys[name] == "" || slices.Contains(names[:i], name) {
 			return "", fmt.Errorf("unexpected or repeated source key field %q", name)
 		}
-		expressions[i] = pgx.Identifier{name}.Sanitize()
-		if keys[name] == "uuid-n-string" {
-			expressions[i] = "replace(" + expressions[i] + "::text, '-', '')"
+		column := pgx.Identifier{name}.Sanitize()
+		switch keys[name] {
+		case "csharp-legacy-uuid":
+			expressions[i] = "'" + tagLegacyUUID + "' || " + column + "::text"
+		case "uuid-n-string":
+			expressions[i] = "'" + tagString + "' || replace(" + column + "::text, '-', '')"
+		case "objectid":
+			expressions[i] = "'" + tagObjectID + "' || " + column
+		case "objectid-or-string":
+			expressions[i] = "CASE WHEN " + column + " ~ '^[0-9a-f]{24}$' THEN '" + tagObjectID + "' ELSE '" + tagString + "' END || " + column
+		case "string":
+			expressions[i] = "'" + tagString + "' || " + column
 		}
 	}
 	order := make([]string, len(primary))
@@ -142,18 +183,18 @@ func (keys sourceKeyFormats) scanQuery(table string, primary, fields []string) (
 	return fmt.Sprintf("SELECT ARRAY[%s] FROM %s ORDER BY %s", strings.Join(expressions, ", "), SanitizeNamespace(table), strings.Join(order, ", ")), nil
 }
 
-func scanSourceStrings(row keyRows) ([]bson.RawValue, error) {
+func scanSourceKeys(row keyRows) ([]bson.RawValue, error) {
 	var values []string
 	if err := row.Scan(&values); err != nil {
 		return nil, toConnectError(err)
 	}
 	tuple := make([]bson.RawValue, len(values))
 	for i, value := range values {
-		typ, data, err := bson.MarshalValue(value)
+		key, err := decodeID(value)
 		if err != nil {
 			return nil, err
 		}
-		tuple[i] = bson.RawValue{Type: typ, Value: data}
+		tuple[i] = key
 	}
 	return tuple, nil
 }

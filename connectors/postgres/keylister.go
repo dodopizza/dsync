@@ -80,7 +80,7 @@ func (l *KeyLister) ScanKeys(ctx context.Context, ns iface.Namespace, keyFields 
 			return toConnectError(err)
 		}
 		defer rows.Close()
-		return emitTuplePages(rows, pageSize, scanSourceStrings, emit)
+		return emitTuplePages(rows, pageSize, scanSourceKeys, emit)
 	}
 	if _, err := shapeDocTable(table, columns, primary); err != nil {
 		return err

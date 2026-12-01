@@ -59,7 +59,7 @@ func TestNativeWitnessChecksSourceSpellingAndReturnsTheOriginalKey(t *testing.T)
 		deleteUpdate(idPart(t, "_id", "ABCD1234567812341234567890ABCDEF"), tenant),
 		upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_UPDATE, []*adiomv1.BsonValue{idKey, tenant}, doc(t, bson.M{"_id": id, "tenant": "west"})),
 	} {
-		_, err := planPostgresUpdates(NewBSONRegistry(), meta, true, []*adiomv1.Update{update})
+		_, err := planPostgresUpdates(NewBSONRegistry(), meta, true, false, []*adiomv1.Update{update})
 		require.Error(t, err)
 	}
 	lister := newKeyLister(f.pool, map[string]string{"db.col": table})
