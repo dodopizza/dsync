@@ -147,6 +147,50 @@ func TestColumnUUIDWireFormats(t *testing.T) {
 	}
 }
 
+func TestColumnModeJSONBScalarWrites(t *testing.T) {
+	meta := sinkTableMetadata{
+		Columns:    []sinkColumnMetadata{{Name: "_id", DatabaseType: "text"}, {Name: "Value", DatabaseType: "jsonb"}},
+		PrimaryKey: []string{"_id"},
+		SourceKeys: sourceKeyFormats{"_id": "string"},
+	}
+	reg := NewBSONRegistry()
+	codecs := pgtype.NewMap()
+	const id = "attempt-1"
+	for _, tc := range []struct {
+		value any
+		want  string
+	}{
+		{"sent", `"sent"`}, {"false", `"false"`}, {`{"sent":true}`, `"{\"sent\":true}"`},
+		{true, "true"}, {int32(42), "42"}, {nil, "null"},
+		{bson.Binary{Data: []byte("abc")}, `"YWJj"`},
+	} {
+		raw := rawDoc(t, bson.M{"_id": id, "Value": tc.value})
+		doc, err := bsonToMap(reg, raw, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := planPostgresUpsert(meta, doc, 0)
+		if err != nil {
+			t.Errorf("snapshot %v: %v", tc.value, err)
+			continue
+		}
+		parts := []*adiomv1.BsonValue{idPart(t, "_id", id)}
+		ops, err := planPostgresUpdates(reg, meta, true, false, []*adiomv1.Update{
+			upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_INSERT, parts, raw),
+			upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_UPDATE, parts, raw),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, op := range append(ops, snapshot) {
+			wire, err := codecs.Encode(pgtype.JSONBOID, pgtype.TextFormatCode, op.values[1], nil)
+			if err != nil || string(wire) != tc.want || op.values[0] != id {
+				t.Errorf("key = %v, jsonb = %s, want %s, error = %v", op.values[0], wire, tc.want, err)
+			}
+		}
+	}
+}
+
 func TestBSONToMapConvertsBinaryValues(t *testing.T) {
 	uuidBytes := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 	doc, err := bson.Marshal(bson.D{

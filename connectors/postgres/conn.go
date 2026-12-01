@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -948,6 +949,17 @@ func (c *conn) sinkTable(namespace string) (sinkTableMetadata, error) {
 	return metadata, nil
 }
 
+func (col sinkColumnMetadata) bindValue(keys sourceKeyFormats, value any) (any, error) {
+	if col.DatabaseType == "jsonb" {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return nil, fmt.Errorf("encode jsonb column %q: %w", col.Name, err)
+		}
+		return json.RawMessage(raw), nil
+	}
+	return keys.postgresValue(col.Name, value), nil
+}
+
 func planPostgresUpsert(metadata sinkTableMetadata, document map[string]interface{}, requestIndex int) (postgresWriteOperation, error) {
 	columnsByName := make(map[string]sinkColumnMetadata, len(metadata.Columns))
 	for _, column := range metadata.Columns {
@@ -960,7 +972,6 @@ func planPostgresUpsert(metadata sinkTableMetadata, document map[string]interfac
 	}
 
 	columns := make([]string, 0, len(metadata.Columns))
-	values := make([]interface{}, 0, len(metadata.Columns))
 	defaultColumns := make([]string, 0, len(metadata.Columns))
 	for _, key := range metadata.PrimaryKey {
 		column, ok := columnsByName[key]
@@ -975,7 +986,6 @@ func planPostgresUpsert(metadata sinkTableMetadata, document map[string]interfac
 			return postgresWriteOperation{}, fmt.Errorf("document is missing non-null key field %q", key)
 		}
 		columns = append(columns, key)
-		values = append(values, metadata.SourceKeys.postgresValue(key, value))
 	}
 
 	for _, column := range metadata.Columns {
@@ -990,11 +1000,10 @@ func planPostgresUpsert(metadata sinkTableMetadata, document map[string]interfac
 		}
 		value, exists := document[column.Name]
 		if exists {
-			if value == nil && !column.Nullable {
+			if value == nil && !column.Nullable && column.DatabaseType != "jsonb" {
 				return postgresWriteOperation{}, fmt.Errorf("column %q is required and cannot be null", column.Name)
 			}
 			columns = append(columns, column.Name)
-			values = append(values, value)
 			continue
 		}
 		if column.HasDefault {
@@ -1005,7 +1014,17 @@ func planPostgresUpsert(metadata sinkTableMetadata, document map[string]interfac
 			return postgresWriteOperation{}, fmt.Errorf("document is missing required column %q", column.Name)
 		}
 		columns = append(columns, column.Name)
-		values = append(values, nil)
+	}
+
+	values := make([]any, len(columns))
+	for i, name := range columns {
+		if value, present := document[name]; present {
+			bound, err := columnsByName[name].bindValue(metadata.SourceKeys, value)
+			if err != nil {
+				return postgresWriteOperation{}, err
+			}
+			values[i] = bound
+		}
 	}
 
 	overrideIdentity := false
@@ -1305,8 +1324,13 @@ func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID, 
 			}
 			operations = append(operations, operation)
 		case adiomv1.UpdateType_UPDATE_TYPE_DELETE:
-			for i, key := range keys {
-				pkValues[i] = metadata.SourceKeys.postgresValue(key, pkValues[i])
+			for _, col := range metadata.Columns {
+				if j := slices.Index(keys, col.Name); j >= 0 {
+					pkValues[j], err = col.bindValue(metadata.SourceKeys, pkValues[j])
+					if err != nil {
+						return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: %w", i, err))
+					}
+				}
 			}
 			operations = append(operations, postgresWriteOperation{delete: true, columns: keys, values: pkValues, requestIndex: i})
 		default:
