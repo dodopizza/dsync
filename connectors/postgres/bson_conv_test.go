@@ -345,11 +345,39 @@ func TestObjectIDOrStringSourceKey(t *testing.T) {
 	if err != nil || query != `SELECT ARRAY[CASE WHEN "_id" ~ '^[0-9a-f]{24}$' THEN 'o:' ELSE 's:' END || "_id"] FROM "public"."items" ORDER BY "_id"` {
 		t.Fatalf("witness query = %s, error = %v", query, err)
 	}
-	for text, want := range map[string]any{"o:" + oid.Hex(): oid, "s:order-1": "order-1"} {
-		got, err := decodeID(text)
-		if err != nil || !reflect.DeepEqual(got, bson.Raw(mustMarshalID(t, want)).Lookup("_id")) {
-			t.Fatalf("decode %s = %v, error = %v", text, got, err)
+	keys["tenant"] = "string"
+	meta := sinkTableMetadata{
+		SourceKeys: keys, PrimaryKey: []string{"tenant", "_id"},
+		Columns: []sinkColumnMetadata{{Name: "_id"}, {Name: "tenant"}},
+	}
+	reg := NewBSONRegistry()
+	for tagged, id := range map[string]any{"o:" + oid.Hex(): oid, "s:507F1F77BCF86CD799439011": "507F1F77BCF86CD799439011"} {
+		doc := rawDoc(t, bson.D{{Key: "_id", Value: id}, {Key: "tenant", Value: "west"}})
+		got, err := decodeID(tagged)
+		if err != nil || !reflect.DeepEqual(got, bson.Raw(doc).Lookup("_id")) {
+			t.Fatalf("decode %q = %v, error = %v", tagged, got, err)
 		}
+		tenant := idPart(t, "tenant", "west")
+		parts := []*adiomv1.BsonValue{idPart(t, "_id", id), tenant}
+		witnessID := &adiomv1.BsonValue{Name: "_id", Type: uint32(got.Type), Data: got.Value}
+		ops, err := planPostgresUpdates(reg, meta, true, false, []*adiomv1.Update{
+			upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_INSERT, parts, doc),
+			upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_UPDATE, parts, doc),
+			deleteUpdate(witnessID, tenant),
+		})
+		if err != nil || len(ops) != 3 || !ops[2].delete {
+			t.Fatalf("operations for %q = %#v, error = %v", tagged, ops, err)
+		}
+		for _, op := range ops {
+			if !reflect.DeepEqual(op.columns, meta.PrimaryKey) || !reflect.DeepEqual(op.values, []any{"west", tagged[2:]}) {
+				t.Fatalf("operation for %q has columns %v and values %v", tagged, op.columns, op.values)
+			}
+		}
+	}
+	if _, err := planPostgresUpdates(reg, meta, true, false, []*adiomv1.Update{
+		deleteUpdate(idPart(t, "_id", oid.Hex()), idPart(t, "tenant", "west")),
+	}); err == nil {
+		t.Fatal("accepted ambiguous string delete")
 	}
 }
 
