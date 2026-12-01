@@ -975,7 +975,7 @@ func planPostgresUpsert(metadata sinkTableMetadata, document map[string]interfac
 			return postgresWriteOperation{}, fmt.Errorf("document is missing non-null key field %q", key)
 		}
 		columns = append(columns, key)
-		values = append(values, value)
+		values = append(values, metadata.SourceKeys.postgresValue(key, value))
 	}
 
 	for _, column := range metadata.Columns {
@@ -1305,6 +1305,9 @@ func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID, 
 			}
 			operations = append(operations, operation)
 		case adiomv1.UpdateType_UPDATE_TYPE_DELETE:
+			for i, key := range keys {
+				pkValues[i] = metadata.SourceKeys.postgresValue(key, pkValues[i])
+			}
 			operations = append(operations, postgresWriteOperation{delete: true, columns: keys, values: pkValues, requestIndex: i})
 		default:
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: unsupported update type: %v", i, update.GetType()))

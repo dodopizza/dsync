@@ -45,6 +45,13 @@ func (keys sourceKeyFormats) checkPrimaryKey(primary []string) error {
 	return nil
 }
 
+func (keys sourceKeyFormats) postgresValue(name string, value any) any {
+	if oid, ok := value.(bson.ObjectID); ok && keys[name] == "objectid" {
+		return oid.Hex()
+	}
+	return value
+}
+
 func (keys sourceKeyFormats) stringValue(name string, value bson.RawValue, csharpLegacyUUID bool) (string, error) {
 	if keys[name] == "csharp-legacy-uuid" {
 		if !csharpLegacyUUID || value.Type != bson.TypeBinary {

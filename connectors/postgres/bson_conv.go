@@ -41,9 +41,6 @@ func bsonValueForPostgres(field string, value interface{}, csharpLegacyUUID bool
 	if text, ok := value.(string); ok {
 		return text, checkText(text, field)
 	}
-	if oid, ok := value.(bson.ObjectID); ok {
-		return oid.Hex(), nil
-	}
 	binary, ok := value.(bson.Binary)
 	if !ok {
 		return value, nil

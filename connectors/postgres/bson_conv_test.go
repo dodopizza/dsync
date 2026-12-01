@@ -247,6 +247,26 @@ func TestObjectIDSourceKey(t *testing.T) {
 	if err != nil || keys.checkDocument(doc, nil, false) != nil {
 		t.Fatalf("ObjectId key rejected, error = %v", err)
 	}
+	payload, err := bson.Marshal(bson.M{"_id": oid, "payload": oid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	values, err := bsonToMap(NewBSONRegistry(), payload, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := sinkTableMetadata{PrimaryKey: []string{"_id"}, SourceKeys: keys, Columns: []sinkColumnMetadata{{Name: "_id"}, {Name: "payload"}}}
+	op, err := planPostgresUpsert(meta, values, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op.values[0] != oid.Hex() {
+		t.Fatalf("snapshot key = %#v", op.values[0])
+	}
+	encoded, err := pgtype.NewMap().Encode(pgtype.JSONBOID, pgtype.TextFormatCode, op.values[1], nil)
+	if err != nil || string(encoded) != `"`+oid.Hex()+`"` {
+		t.Fatalf("jsonb payload = %s, error = %v", encoded, err)
+	}
 	query, err := keys.scanQuery("public.items", []string{"_id"}, nil)
 	if err != nil || query != `SELECT ARRAY['o:' || "_id"] FROM "public"."items" ORDER BY "_id"` {
 		t.Fatalf("witness query = %s, error = %v", query, err)
@@ -256,7 +276,7 @@ func TestObjectIDSourceKey(t *testing.T) {
 		t.Fatalf("witness ID = %v, error = %v", witnessID, err)
 	}
 	update := &adiomv1.Update{Type: adiomv1.UpdateType_UPDATE_TYPE_DELETE, Id: []*adiomv1.BsonValue{{Name: "_id", Type: uint32(witnessID.Type), Data: witnessID.Value}}}
-	ops, err := planPostgresUpdates(NewBSONRegistry(), sinkTableMetadata{PrimaryKey: []string{"_id"}, SourceKeys: keys, Columns: []sinkColumnMetadata{{Name: "_id"}}}, true, false, []*adiomv1.Update{update})
+	ops, err := planPostgresUpdates(NewBSONRegistry(), meta, true, false, []*adiomv1.Update{update})
 	if err != nil || len(ops) != 1 || !ops[0].delete || ops[0].values[0] != oid.Hex() {
 		t.Fatalf("delete = %#v, error = %v", ops, err)
 	}
