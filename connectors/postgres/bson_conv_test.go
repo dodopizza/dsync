@@ -224,3 +224,40 @@ func TestBSONRegistryEncodesPostgresUUIDAsUUID(t *testing.T) {
 		t.Fatalf("binary = %#v", got)
 	}
 }
+
+func TestObjectIDSourceKey(t *testing.T) {
+	var keys sourceKeyFormats
+	if err := keys.add("_id", "text", "dsync-key:objectid", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&sourceKeyFormats{}).add("_id", "uuid", "dsync-key:objectid", false); err == nil {
+		t.Fatal("objectid accepted for a uuid column")
+	}
+	oid := bson.NewObjectID()
+	for name, value := range map[string]any{"string": oid.Hex(), "int": int32(1)} {
+		doc, err := bson.Marshal(bson.D{{Key: "_id", Value: value}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := keys.checkDocument(doc, nil, false); err == nil {
+			t.Fatalf("%s accepted as an ObjectId key", name)
+		}
+	}
+	doc, err := bson.Marshal(bson.D{{Key: "_id", Value: oid}})
+	if err != nil || keys.checkDocument(doc, nil, false) != nil {
+		t.Fatalf("ObjectId key rejected, error = %v", err)
+	}
+	query, err := keys.scanQuery("public.items", []string{"_id"}, nil)
+	if err != nil || query != `SELECT ARRAY['o:' || "_id"] FROM "public"."items" ORDER BY "_id"` {
+		t.Fatalf("witness query = %s, error = %v", query, err)
+	}
+	witnessID, err := decodeID("o:" + oid.Hex())
+	if err != nil || !reflect.DeepEqual(witnessID, bson.Raw(doc).Lookup("_id")) {
+		t.Fatalf("witness ID = %v, error = %v", witnessID, err)
+	}
+	update := &adiomv1.Update{Type: adiomv1.UpdateType_UPDATE_TYPE_DELETE, Id: []*adiomv1.BsonValue{{Name: "_id", Type: uint32(witnessID.Type), Data: witnessID.Value}}}
+	ops, err := planPostgresUpdates(NewBSONRegistry(), sinkTableMetadata{PrimaryKey: []string{"_id"}, SourceKeys: keys, Columns: []sinkColumnMetadata{{Name: "_id"}}}, true, false, []*adiomv1.Update{update})
+	if err != nil || len(ops) != 1 || !ops[0].delete || ops[0].values[0] != oid.Hex() {
+		t.Fatalf("delete = %#v, error = %v", ops, err)
+	}
+}

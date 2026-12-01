@@ -20,7 +20,7 @@ func (keys *sourceKeyFormats) add(name, typ, comment string, nondeterministicCol
 	if nondeterministicCollation {
 		return fmt.Errorf("source key column %q requires a deterministic collation", name)
 	}
-	if strings.Contains(name, ".") || !((format == "uuid-n-string" || format == "csharp-legacy-uuid") && typ == "uuid" || format == "string" && typ == "text") {
+	if strings.Contains(name, ".") || !((format == "uuid-n-string" || format == "csharp-legacy-uuid") && typ == "uuid" || (format == "string" || format == "objectid") && typ == "text") {
 		return fmt.Errorf("unsupported source key declaration for column %q", name)
 	}
 	if *keys == nil {
@@ -55,6 +55,13 @@ func (keys sourceKeyFormats) stringValue(name string, value bson.RawValue, cshar
 			return "", fmt.Errorf("invalid C# legacy UUID in source key column %q", name)
 		}
 		return string(data), nil
+	}
+	if keys[name] == "objectid" {
+		oid, ok := value.ObjectIDOK()
+		if !ok || len(value.Value) != len(oid) {
+			return "", fmt.Errorf("source key column %q needs a BSON ObjectId", name)
+		}
+		return oid.Hex(), nil
 	}
 	if value.Type != bson.TypeString {
 		return "", fmt.Errorf("source key column %q needs a BSON string", name)
@@ -146,6 +153,8 @@ func (keys sourceKeyFormats) scanQuery(table string, primary, fields []string) (
 			expressions[i] = "'" + tagLegacyUUID + "' || " + column + "::text"
 		case "uuid-n-string":
 			expressions[i] = "'" + tagString + "' || replace(" + column + "::text, '-', '')"
+		case "objectid":
+			expressions[i] = "'" + tagObjectID + "' || " + column
 		case "string":
 			expressions[i] = "'" + tagString + "' || " + column
 		}
