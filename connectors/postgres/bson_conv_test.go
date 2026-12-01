@@ -313,3 +313,50 @@ func TestObjectIDSourceKey(t *testing.T) {
 		t.Fatalf("delete = %#v, error = %v", ops, err)
 	}
 }
+
+func TestObjectIDOrStringSourceKey(t *testing.T) {
+	var keys sourceKeyFormats
+	if err := keys.add("_id", "text", "dsync-key:objectid-or-string", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&sourceKeyFormats{}).add("_id", "uuid", "dsync-key:objectid-or-string", false); err == nil {
+		t.Fatal("objectid-or-string accepted for a uuid column")
+	}
+	oid := bson.NewObjectID()
+	for name, tc := range map[string]struct {
+		value any
+		ok    bool
+	}{
+		"objectid":      {oid, true},
+		"plain string":  {"order-1", true},
+		"upper hex":     {"507F1F77BCF86CD799439011", true},
+		"short hex":     {"507f1f77bcf86cd7994390", true},
+		"ambiguous hex": {oid.Hex(), false},
+		"int":           {int32(1), false},
+	} {
+		if err := keys.checkDocument(mustMarshalID(t, tc.value), nil, false); (err == nil) != tc.ok {
+			t.Fatalf("%s: error = %v", name, err)
+		}
+	}
+	if keys.postgresValue("_id", oid) != oid.Hex() || keys.postgresValue("_id", "order-1") != "order-1" {
+		t.Fatal("unexpected postgres key value")
+	}
+	query, err := keys.scanQuery("public.items", []string{"_id"}, nil)
+	if err != nil || query != `SELECT ARRAY[CASE WHEN "_id" ~ '^[0-9a-f]{24}$' THEN 'o:' ELSE 's:' END || "_id"] FROM "public"."items" ORDER BY "_id"` {
+		t.Fatalf("witness query = %s, error = %v", query, err)
+	}
+	for text, want := range map[string]any{"o:" + oid.Hex(): oid, "s:order-1": "order-1"} {
+		got, err := decodeID(text)
+		if err != nil || !reflect.DeepEqual(got, bson.Raw(mustMarshalID(t, want)).Lookup("_id")) {
+			t.Fatalf("decode %s = %v, error = %v", text, got, err)
+		}
+	}
+}
+
+func mustMarshalID(t *testing.T, id any) []byte {
+	doc, err := bson.Marshal(bson.D{{Key: "_id", Value: id}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
