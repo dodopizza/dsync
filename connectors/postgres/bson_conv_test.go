@@ -34,7 +34,7 @@ func TestColumnModeUUIDAndNUL(t *testing.T) {
 	if got["name"] != "ab" {
 		t.Fatalf("name = %#v", got["name"])
 	}
-	if got["_id"].(pgtype.UUID).String() != "03020100-0504-0706-0809-0a0b0c0d0e0f" {
+	if got["_id"].(columnUUID).String() != "03020100-0504-0706-0809-0a0b0c0d0e0f" {
 		t.Fatalf("ID = %#v", got["_id"])
 	}
 	payload, err := json.Marshal(got["payload"])
@@ -99,7 +99,7 @@ func TestColumnModeCDCKeyConversion(t *testing.T) {
 	}
 	id := []*adiomv1.BsonValue{{Type: uint32(typ), Data: data}}
 	values, err := fromMongoID(NewBSONRegistry(), id, []string{"_id"}, true)
-	if err != nil || values[0].(pgtype.UUID).String() != "03020100-0504-0706-0809-0a0b0c0d0e0f" {
+	if err != nil || values[0].(columnUUID).String() != "03020100-0504-0706-0809-0a0b0c0d0e0f" {
 		t.Fatalf("values = %#v, error = %v", values, err)
 	}
 	if _, err := fromMongoID(NewBSONRegistry(), id, []string{"_id"}, false); err == nil {
@@ -111,6 +111,39 @@ func TestColumnModeCDCKeyConversion(t *testing.T) {
 	}
 	if _, err := fromMongoID(NewBSONRegistry(), []*adiomv1.BsonValue{{Type: uint32(typ), Data: data}}, []string{"_id"}, true); err == nil {
 		t.Fatal("NUL in nested primary key accepted")
+	}
+}
+
+func TestColumnUUIDWireFormats(t *testing.T) {
+	binary := bson.Binary{Subtype: bson.TypeBinaryUUIDOld, Data: []byte{3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15}}
+	const uuidText = "00010203-0405-0607-0809-0a0b0c0d0e0f"
+	reg := NewBSONRegistry()
+	codecs := pgtype.NewMap()
+	for _, tc := range []struct {
+		key  any
+		json string
+	}{
+		{binary, `"` + uuidText + `"`},
+		{bson.D{{Key: "ids", Value: bson.A{binary}}}, `{"ids":["` + uuidText + `"]}`},
+	} {
+		raw, err := bson.Marshal(bson.M{"_id": tc.key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := bsonToMap(reg, raw, true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts, err := fromMongoID(reg, []*adiomv1.BsonValue{idPart(t, "_id", tc.key)}, []string{"_id"}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, value := range []any{snapshot["_id"], parts[0]} {
+			wire, err := codecs.Encode(pgtype.JSONBOID, pgtype.TextFormatCode, value, nil)
+			if err != nil || string(wire) != tc.json {
+				t.Errorf("jsonb = %s, want %s, error = %v", wire, tc.json, err)
+			}
+		}
 	}
 }
 
@@ -131,10 +164,9 @@ func TestBSONToMapConvertsBinaryValues(t *testing.T) {
 	if !reflect.DeepEqual(got["bytes"], []byte("data")) {
 		t.Fatalf("bytes = %#v", got["bytes"])
 	}
-	wantUUID := pgtype.UUID{Valid: true}
-	copy(wantUUID.Bytes[:], uuidBytes)
-	if !reflect.DeepEqual(got["uuid"], wantUUID) {
-		t.Fatalf("uuid = %#v, want %#v", got["uuid"], wantUUID)
+	wire, err := pgtype.NewMap().Encode(pgtype.UUIDOID, pgtype.BinaryFormatCode, got["uuid"], nil)
+	if err != nil || !reflect.DeepEqual(wire, uuidBytes) {
+		t.Fatalf("uuid = %x, want %x, error = %v", wire, uuidBytes, err)
 	}
 }
 

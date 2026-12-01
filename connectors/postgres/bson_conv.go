@@ -4,10 +4,17 @@ import (
 	"bytes"
 	"fmt"
 	"net/netip"
+	"uuid"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+type columnUUID struct{ uuid.UUID }
+
+func (u columnUUID) UUIDValue() (pgtype.UUID, error) {
+	return pgtype.UUID{Bytes: u.UUID, Valid: true}, nil
+}
 
 // bsonToMap converts BSON data to a map[string]interface{}. The _id field is
 // removed when it is synthetic rather than a destination column.
@@ -27,10 +34,6 @@ func bsonToMap(reg *bson.Registry, data []byte, preserveID, csharpLegacyUUID boo
 		if err != nil {
 			return nil, err
 		}
-		converted, err = bsonJSONValue(converted, csharpLegacyUUID)
-		if err != nil {
-			return nil, err
-		}
 		m[key] = converted
 	}
 
@@ -43,7 +46,7 @@ func bsonValueForPostgres(field string, value interface{}, csharpLegacyUUID bool
 	}
 	binary, ok := value.(bson.Binary)
 	if !ok {
-		return value, nil
+		return bsonJSONValue(value, csharpLegacyUUID)
 	}
 	switch binary.Subtype {
 	case bson.TypeBinaryGeneric:
@@ -61,7 +64,7 @@ func bsonValueForPostgres(field string, value interface{}, csharpLegacyUUID bool
 		if binary.Subtype == bson.TypeBinaryUUIDOld {
 			data = swapLegacyUUID(data)
 		}
-		return pgtype.UUID{Bytes: [16]byte(data), Valid: true}, nil
+		return columnUUID{uuid.UUID(data)}, nil
 	default:
 		return value, nil
 	}
@@ -73,11 +76,15 @@ func bsonJSONValue(value any, csharpLegacyUUID bool) (any, error) {
 		if value.Subtype != bson.TypeBinaryUUID && (value.Subtype != bson.TypeBinaryUUIDOld || !csharpLegacyUUID) {
 			return value, nil
 		}
-		converted, err := bsonValueForPostgres("jsonb", value, csharpLegacyUUID)
-		if err != nil {
-			return nil, err
+		return bsonValueForPostgres("jsonb", value, csharpLegacyUUID)
+	case bson.D:
+		for i, field := range value {
+			converted, err := bsonJSONValue(field.Value, csharpLegacyUUID)
+			if err != nil {
+				return nil, err
+			}
+			value[i].Value = converted
 		}
-		return converted.(pgtype.UUID).String(), nil
 	case map[string]interface{}:
 		for key, nested := range value {
 			converted, err := bsonJSONValue(nested, csharpLegacyUUID)
@@ -94,7 +101,6 @@ func bsonJSONValue(value any, csharpLegacyUUID bool) (any, error) {
 			}
 			value[i] = converted
 		}
-
 	}
 	return value, nil
 }
