@@ -355,3 +355,12 @@ func TestScanKeysRefusesATableClaimedByAnotherNamespace(t *testing.T) {
 
 	require.ErrorContains(t, err, "both resolve to table public.orders")
 }
+
+func TestSourceKeyScanOrdersByIDFirstSoTheWitnessNeverSplitsAnID(t *testing.T) {
+	keys := sourceKeyFormats{"_id": "uuid-n-string", "tenant": "string"}
+
+	query, err := keys.scanQuery("public.items", []string{"tenant", "_id"}, []string{"tenant"})
+
+	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(query, `ORDER BY "_id", "tenant"`), query)
+}

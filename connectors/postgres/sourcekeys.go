@@ -135,9 +135,11 @@ func (keys sourceKeyFormats) scanQuery(table string, primary, fields []string) (
 			expressions[i] = "replace(" + expressions[i] + "::text, '-', '')"
 		}
 	}
-	order := make([]string, len(primary))
-	for i, name := range primary {
-		order[i] = pgx.Identifier{name}.Sanitize()
+	order := []string{pgx.Identifier{idField}.Sanitize()}
+	for _, name := range primary {
+		if name != idField {
+			order = append(order, pgx.Identifier{name}.Sanitize())
+		}
 	}
 	return fmt.Sprintf("SELECT ARRAY[%s] FROM %s ORDER BY %s", strings.Join(expressions, ", "), SanitizeNamespace(table), strings.Join(order, ", ")), nil
 }
