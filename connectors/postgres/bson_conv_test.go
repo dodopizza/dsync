@@ -214,6 +214,17 @@ func TestBSONToMapConvertsBinaryValues(t *testing.T) {
 	}
 }
 
+func TestBSONToMapRejectsNestedLegacyUUIDWithoutFlag(t *testing.T) {
+	legacy := bson.Binary{Subtype: bson.TypeBinaryUUIDOld, Data: make([]byte, 16)}
+	doc, err := bson.Marshal(bson.D{{Key: "payload", Value: bson.D{{Key: "items", Value: bson.A{legacy}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bsonToMap(NewBSONRegistry(), doc, false, false); err == nil {
+		t.Fatal("nested legacy UUID accepted without flag")
+	}
+}
+
 func TestBSONToMapRejectsLegacyUUID(t *testing.T) {
 	doc, err := bson.Marshal(bson.D{{
 		Key: "uuid",
