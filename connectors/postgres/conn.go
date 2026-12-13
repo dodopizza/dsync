@@ -1266,11 +1266,11 @@ func deleteKeyColumns(metadata sinkTableMetadata, parts []*adiomv1.BsonValue) ([
 	seen := make(map[string]bool, len(parts))
 	for _, part := range parts {
 		name := part.GetName()
-		if name == "" || seen[name] || !slices.ContainsFunc(metadata.Columns, func(c sinkColumnMetadata) bool { return c.Name == name }) {
+		if name == "" || seen[name] {
 			return nil, fmt.Errorf("invalid or repeated delete key column %q", name)
 		}
 		seen[name] = true
-		if !slices.Contains(metadata.PrimaryKey, name) {
+		if !slices.Contains(metadata.PrimaryKey, name) && slices.ContainsFunc(metadata.Columns, func(c sinkColumnMetadata) bool { return c.Name == name }) {
 			keys = append(slices.Clip(keys), name)
 		}
 	}
