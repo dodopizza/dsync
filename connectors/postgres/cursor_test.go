@@ -37,7 +37,7 @@ func TestCompositeMongoIDRoundTripDatabaseTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := fromMongoID(NewBSONRegistry(), id, []string{"first", "second", "third"})
+	got, err := fromMongoID(NewBSONRegistry(), id, []string{"first", "second", "third"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestScalarByteaMongoIDRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := fromMongoID(NewBSONRegistry(), id, []string{"id"})
+	got, err := fromMongoID(NewBSONRegistry(), id, []string{"id"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

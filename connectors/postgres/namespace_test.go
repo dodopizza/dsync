@@ -44,7 +44,7 @@ func TestSourceIDUsesNamedPrimaryKeyPartsWithIDLast(t *testing.T) {
 	if got := []string{id[0].GetName(), id[1].GetName()}; !reflect.DeepEqual(got, []string{"tenant", "_id"}) {
 		t.Fatalf("ID order = %v", got)
 	}
-	values, err := fromMongoID(NewBSONRegistry(), id, []string{"_id", "tenant"})
+	values, err := fromMongoID(NewBSONRegistry(), id, []string{"_id", "tenant"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

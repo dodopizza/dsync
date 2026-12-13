@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -49,9 +50,10 @@ type PostgresSettings struct {
 	// This disables triggers and rules, useful when replicating data
 	EnableReplicaMode bool
 
-	DocumentMode    bool
-	UpdatedAtColumn string
-	UpdatedAtField  string
+	DocumentMode     bool
+	CSharpLegacyUUID bool
+	UpdatedAtColumn  string
+	UpdatedAtField   string
 }
 
 func init() {
@@ -947,6 +949,17 @@ func (c *conn) sinkTable(namespace string) (sinkTableMetadata, error) {
 	return metadata, nil
 }
 
+func (col sinkColumnMetadata) bindValue(keys sourceKeyFormats, value any) (any, error) {
+	if col.DatabaseType == "jsonb" {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return nil, fmt.Errorf("encode jsonb column %q: %w", col.Name, err)
+		}
+		return json.RawMessage(raw), nil
+	}
+	return keys.postgresValue(col.Name, value), nil
+}
+
 func planPostgresUpsert(metadata sinkTableMetadata, document map[string]interface{}, requestIndex int) (postgresWriteOperation, error) {
 	columnsByName := make(map[string]sinkColumnMetadata, len(metadata.Columns))
 	for _, column := range metadata.Columns {
@@ -959,7 +972,6 @@ func planPostgresUpsert(metadata sinkTableMetadata, document map[string]interfac
 	}
 
 	columns := make([]string, 0, len(metadata.Columns))
-	values := make([]interface{}, 0, len(metadata.Columns))
 	defaultColumns := make([]string, 0, len(metadata.Columns))
 	for _, key := range metadata.PrimaryKey {
 		column, ok := columnsByName[key]
@@ -974,7 +986,6 @@ func planPostgresUpsert(metadata sinkTableMetadata, document map[string]interfac
 			return postgresWriteOperation{}, fmt.Errorf("document is missing non-null key field %q", key)
 		}
 		columns = append(columns, key)
-		values = append(values, value)
 	}
 
 	for _, column := range metadata.Columns {
@@ -989,11 +1000,10 @@ func planPostgresUpsert(metadata sinkTableMetadata, document map[string]interfac
 		}
 		value, exists := document[column.Name]
 		if exists {
-			if value == nil && !column.Nullable {
+			if value == nil && !column.Nullable && column.DatabaseType != "jsonb" {
 				return postgresWriteOperation{}, fmt.Errorf("column %q is required and cannot be null", column.Name)
 			}
 			columns = append(columns, column.Name)
-			values = append(values, value)
 			continue
 		}
 		if column.HasDefault {
@@ -1004,7 +1014,17 @@ func planPostgresUpsert(metadata sinkTableMetadata, document map[string]interfac
 			return postgresWriteOperation{}, fmt.Errorf("document is missing required column %q", column.Name)
 		}
 		columns = append(columns, column.Name)
-		values = append(values, nil)
+	}
+
+	values := make([]any, len(columns))
+	for i, name := range columns {
+		if value, present := document[name]; present {
+			bound, err := columnsByName[name].bindValue(metadata.SourceKeys, value)
+			if err != nil {
+				return postgresWriteOperation{}, err
+			}
+			values[i] = bound
+		}
 	}
 
 	overrideIdentity := false
@@ -1087,7 +1107,11 @@ func buildDeleteQuery(namespace string, columns []string, values []any) string {
 		if values[i] == nil {
 			op = "IS NOT DISTINCT FROM"
 		}
-		where[i] = fmt.Sprintf("%s %s $%d", pgx.Identifier{name}.Sanitize(), op, i+1)
+		column := pgx.Identifier{name}.Sanitize()
+		where[i] = fmt.Sprintf("%s %s $%d", column, op, i+1)
+		if raw, ok := values[i].(json.RawMessage); ok && string(raw) == "null" {
+			where[i] = fmt.Sprintf("(%s IS NULL OR %s)", column, where[i])
+		}
 	}
 	return fmt.Sprintf("DELETE FROM %s WHERE %s", SanitizeNamespace(namespace), strings.Join(where, " AND "))
 }
@@ -1142,10 +1166,14 @@ func (c *conn) WriteData(ctx context.Context, r *connect.Request[adiomv1.WriteDa
 
 	operations := make([]postgresWriteOperation, 0, len(r.Msg.GetData()))
 	for i, data := range r.Msg.GetData() {
-		if err := metadata.SourceKeys.checkDocument(data, nil); err != nil {
+		if err := metadata.SourceKeys.checkDocument(data, nil, c.settings.CSharpLegacyUUID); err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("document %d: %w", i, err))
 		}
-		document, err := bsonToMap(c.bsonRegistry, data, c.hasIDColumn[namespace])
+		data, err := stripColumnNUL(data, metadata.PrimaryKey)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("document %d: %w", i, err))
+		}
+		document, err := bsonToMap(c.bsonRegistry, data, c.hasIDColumn[namespace], c.settings.CSharpLegacyUUID)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				slog.Error("Failed to unmarshal BSON document", "index", i, "error", err)
@@ -1166,9 +1194,14 @@ func (c *conn) WriteData(ctx context.Context, r *connect.Request[adiomv1.WriteDa
 }
 
 // fromMongoID extracts the original primary key values from BSON ID
-func fromMongoID(reg *bson.Registry, id []*adiomv1.BsonValue, primaryKeys []string) ([]interface{}, error) {
+func fromMongoID(reg *bson.Registry, id []*adiomv1.BsonValue, primaryKeys []string, csharpLegacyUUID bool) ([]interface{}, error) {
 	if len(id) == 0 {
 		return nil, fmt.Errorf("expected at least one ID value")
+	}
+	for _, part := range id {
+		if _, err := (documentRules{}).value(bson.RawValue{Type: bson.Type(part.GetType()), Value: part.GetData()}, part.GetName()); err != nil {
+			return nil, err
+		}
 	}
 	if len(id) > 1 {
 		parts := make(map[string]*adiomv1.BsonValue, len(id))
@@ -1188,7 +1221,7 @@ func fromMongoID(reg *bson.Registry, id []*adiomv1.BsonValue, primaryKeys []stri
 			if err := rawValue.UnmarshalWithRegistry(reg, &value); err != nil {
 				return nil, err
 			}
-			value, err := bsonValueForPostgres(primaryKey, value)
+			value, err := bsonValueForPostgres(primaryKey, value, csharpLegacyUUID)
 			if err != nil {
 				return nil, err
 			}
@@ -1218,7 +1251,7 @@ func fromMongoID(reg *bson.Registry, id []*adiomv1.BsonValue, primaryKeys []stri
 	}
 
 	// Single key
-	value, err := bsonValueForPostgres(primaryKeys[0], value)
+	value, err := bsonValueForPostgres(primaryKeys[0], value, csharpLegacyUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -1249,13 +1282,13 @@ func deleteKeyColumns(metadata sinkTableMetadata, parts []*adiomv1.BsonValue) ([
 	return keys, nil
 }
 
-func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID bool, updates []*adiomv1.Update) ([]postgresWriteOperation, error) {
+func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID, csharpLegacyUUID bool, updates []*adiomv1.Update) ([]postgresWriteOperation, error) {
 	operations := make([]postgresWriteOperation, 0, len(updates))
 	for i, update := range updates {
 		if update.GetType() == adiomv1.UpdateType_UPDATE_TYPE_UNKNOWN {
 			continue
 		}
-		if err := metadata.SourceKeys.checkUpdate(update); err != nil {
+		if err := metadata.SourceKeys.checkUpdate(update, csharpLegacyUUID); err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: %w", i, err))
 		}
 		keys := metadata.PrimaryKey
@@ -1266,7 +1299,7 @@ func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID b
 				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: %w", i, err))
 			}
 		}
-		pkValues, err := fromMongoID(reg, update.GetId(), keys)
+		pkValues, err := fromMongoID(reg, update.GetId(), keys, csharpLegacyUUID)
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: failed to extract primary key: %w", i, err))
 		}
@@ -1275,7 +1308,11 @@ func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID b
 		}
 		switch update.GetType() {
 		case adiomv1.UpdateType_UPDATE_TYPE_INSERT, adiomv1.UpdateType_UPDATE_TYPE_UPDATE:
-			document, err := bsonToMap(reg, update.GetData(), hasID)
+			data, err := stripColumnNUL(update.GetData(), metadata.PrimaryKey)
+			if err != nil {
+				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: %w", i, err))
+			}
+			document, err := bsonToMap(reg, data, hasID, csharpLegacyUUID)
 			if err != nil {
 				if !errors.Is(err, context.Canceled) {
 					slog.Error("Failed to unmarshal BSON update", "index", i, "error", err)
@@ -1291,6 +1328,14 @@ func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID b
 			}
 			operations = append(operations, operation)
 		case adiomv1.UpdateType_UPDATE_TYPE_DELETE:
+			for _, col := range metadata.Columns {
+				if j := slices.Index(keys, col.Name); j >= 0 {
+					pkValues[j], err = col.bindValue(metadata.SourceKeys, pkValues[j])
+					if err != nil {
+						return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: %w", i, err))
+					}
+				}
+			}
 			operations = append(operations, postgresWriteOperation{delete: true, columns: keys, values: pkValues, requestIndex: i})
 		default:
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: unsupported update type: %v", i, update.GetType()))
@@ -1321,7 +1366,7 @@ func (c *conn) WriteUpdates(ctx context.Context, r *connect.Request[adiomv1.Writ
 		}
 	}
 
-	operations, err := planPostgresUpdates(c.bsonRegistry, metadata, c.hasIDColumn[namespace], r.Msg.GetUpdates())
+	operations, err := planPostgresUpdates(c.bsonRegistry, metadata, c.hasIDColumn[namespace], c.settings.CSharpLegacyUUID, r.Msg.GetUpdates())
 	if err != nil {
 		return nil, err
 	}

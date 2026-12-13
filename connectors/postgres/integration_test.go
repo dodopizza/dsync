@@ -90,7 +90,7 @@ func TestPostgresConnectorLiveRoundTrip(t *testing.T) {
 		if len(res.Msg.GetData()) != 1 {
 			t.Fatalf("%s returned %d documents", namespace, len(res.Msg.GetData()))
 		}
-		document, err := bsonToMap(c.bsonRegistry, res.Msg.GetData()[0], true)
+		document, err := bsonToMap(c.bsonRegistry, res.Msg.GetData()[0], true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
