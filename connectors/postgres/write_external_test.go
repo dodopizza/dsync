@@ -137,6 +137,10 @@ func item(t *testing.T, id int32, v any) []byte {
 	return doc(t, bson.M{"id": id, "v": v})
 }
 
+func orphan(t *testing.T, id int32) []byte {
+	return doc(t, bson.M{"id": id, "v": "orphan", "ref": int32(999)})
+}
+
 func idValue(t *testing.T, id int32) []*adiomv1.BsonValue {
 	typ, data, err := marshalValueWithRegistry(NewBSONRegistry(), id)
 	require.NoError(t, err)
@@ -279,11 +283,11 @@ func TestWriteDataBatchIsAtomic(t *testing.T) {
 	ctx := testContext(t)
 	f := newWriteFixture(ctx, t)
 
-	err := f.writeData(ctx, item(t, 1, "a"), item(t, 2, "b"), item(t, 3, "a\x00b"))
+	err := f.writeData(ctx, item(t, 1, "a"), item(t, 2, "b"), orphan(t, 3))
 
 	require.Error(t, err)
 	assert.Equal(t, connect.CodeInternal, connect.CodeOf(err))
-	assert.Equal(t, "22021", sqlState(t, err))
+	assert.Equal(t, "23503", sqlState(t, err))
 	assert.Empty(t, f.rows(ctx, t))
 }
 
@@ -292,12 +296,12 @@ func TestWriteUpdatesBatchIsAtomic(t *testing.T) {
 	f := newWriteFixture(ctx, t)
 	require.NoError(t, f.writeData(ctx, item(t, 1, "a")))
 
-	nulByteInsert := &adiomv1.Update{Id: idValue(t, 3), Type: adiomv1.UpdateType_UPDATE_TYPE_INSERT, Data: item(t, 3, "a\x00b")}
-	err := f.writeUpdates(ctx, upsert(t, 1, "changed"), upsert(t, 2, "b"), nulByteInsert)
+	orphanInsert := &adiomv1.Update{Id: idValue(t, 3), Type: adiomv1.UpdateType_UPDATE_TYPE_INSERT, Data: orphan(t, 3)}
+	err := f.writeUpdates(ctx, upsert(t, 1, "changed"), upsert(t, 2, "b"), orphanInsert)
 
 	require.Error(t, err)
 	assert.Equal(t, connect.CodeInternal, connect.CodeOf(err))
-	assert.Equal(t, "22021", sqlState(t, err))
+	assert.Equal(t, "23503", sqlState(t, err))
 	assert.Equal(t, map[int32]string{1: "a"}, f.rows(ctx, t))
 }
 

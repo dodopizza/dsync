@@ -102,7 +102,7 @@ func TestColumnModeDeleteKeepsTheSourceShard(t *testing.T) {
 		assert.Equal(t, []any{"same-id", shard}, ops[0].values)
 		assert.Contains(t, ops[0].query("public.items", meta.PrimaryKey), `"tenant"`)
 	}
-	ops, err := planPostgresUpdates(NewBSONRegistry(), meta, true, []*adiomv1.Update{deleteUpdate(id, idPart(t, "region.code", "west"))})
+	ops, err := planPostgresUpdates(NewBSONRegistry(), meta, true, false, []*adiomv1.Update{deleteUpdate(id, idPart(t, "region.code", "west"))})
 	require.NoError(t, err)
 	require.Len(t, ops, 1)
 	assert.Equal(t, []any{"same-id"}, ops[0].values)
