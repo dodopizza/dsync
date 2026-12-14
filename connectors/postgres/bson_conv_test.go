@@ -147,7 +147,7 @@ func TestColumnUUIDWireFormats(t *testing.T) {
 	}
 }
 
-func TestColumnModeJSONBScalarWrites(t *testing.T) {
+func TestColumnModeJSONBWrites(t *testing.T) {
 	meta := sinkTableMetadata{
 		Columns:    []sinkColumnMetadata{{Name: "_id", DatabaseType: "text"}, {Name: "Value", DatabaseType: "jsonb"}},
 		PrimaryKey: []string{"_id"},
@@ -163,6 +163,10 @@ func TestColumnModeJSONBScalarWrites(t *testing.T) {
 		{"sent", `"sent"`}, {"false", `"false"`}, {`{"sent":true}`, `"{\"sent\":true}"`},
 		{true, "true"}, {int32(42), "42"}, {nil, "null"},
 		{bson.Binary{Data: []byte("abc")}, `"YWJj"`},
+		{bson.M{"data": bson.Binary{Data: []byte("abc")}}, `{"data":"YWJj"}`},
+		{bson.A{bson.Binary{Data: []byte{1, 2}}}, `["AQI="]`},
+		{bson.A{bson.Binary{}}, `[""]`},
+		{bson.A{bson.Binary{Subtype: bson.TypeBinaryMD5, Data: []byte("abc")}}, `[{"Subtype":5,"Data":"YWJj"}]`},
 	} {
 		raw := rawDoc(t, bson.M{"_id": id, "Value": tc.value})
 		doc, err := bsonToMap(reg, raw, true, false)

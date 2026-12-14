@@ -73,9 +73,6 @@ func bsonValueForPostgres(field string, value interface{}, csharpLegacyUUID bool
 func bsonJSONValue(value any, csharpLegacyUUID bool) (any, error) {
 	switch value := value.(type) {
 	case bson.Binary:
-		if value.Subtype != bson.TypeBinaryUUID && value.Subtype != bson.TypeBinaryUUIDOld {
-			return value, nil
-		}
 		return bsonValueForPostgres("jsonb", value, csharpLegacyUUID)
 	case bson.D:
 		for i, field := range value {
