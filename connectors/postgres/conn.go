@@ -978,6 +978,9 @@ func (col sinkColumnMetadata) bindValue(keys sourceKeyFormats, value any) (any, 
 			return nil, fmt.Errorf("column %q requires a base64 string or generic binary, got %T", col.Name, value)
 		}
 	}
+	if _, ok := value.(string); ok && col.DatabaseType == "bytea" {
+		return nil, fmt.Errorf("bytea column %q rejects BSON strings: use generic binary or, for non-key base64 values, add COMMENT '%s'", col.Name, decodeBase64)
+	}
 	if col.DatabaseType == "jsonb" {
 		raw, err := json.Marshal(value)
 		if err != nil {

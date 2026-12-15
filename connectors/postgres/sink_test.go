@@ -31,22 +31,27 @@ func TestPlanPostgresUpsertDecodesBase64(t *testing.T) {
 		{[]byte("AP8="), []byte("AP8=")},
 		{nil, nil},
 	} {
-		op, err := planPostgresUpsert(meta, map[string]any{"id": 1, "etag": tc.input, "raw": "AP8="}, 0)
+		op, err := planPostgresUpsert(meta, map[string]any{"id": 1, "etag": tc.input, "raw": []byte("AP8=")}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(op.values, []any{1, tc.want, "AP8="}) {
+		if !reflect.DeepEqual(op.values, []any{1, tc.want, []byte("AP8=")}) {
 			t.Fatalf("input %#v: values = %#v", tc.input, op.values)
 		}
 	}
 	for _, input := range []any{"AP8", "AP9=", "AQID!!!!", int32(7)} {
-		_, err := planPostgresUpsert(meta, map[string]any{"id": 1, "etag": input, "raw": "AP8="}, 0)
+		_, err := planPostgresUpsert(meta, map[string]any{"id": 1, "etag": input, "raw": []byte("AP8=")}, 0)
 		if err == nil || !strings.Contains(err.Error(), "etag") {
 			t.Fatalf("input %#v: expected etag error, got %v", input, err)
 		}
 	}
 
-	data := rawDoc(t, bson.D{{Key: "etag", Value: "AP\x008="}, {Key: "raw", Value: "AP8="}})
+	_, err = planPostgresUpsert(meta, map[string]any{"id": 1, "raw": "AP8="}, 0)
+	if err == nil || !strings.Contains(err.Error(), `"raw"`) || !strings.Contains(err.Error(), "COMMENT 'dsync-decode:base64'") {
+		t.Fatalf("expected decode comment hint for raw, got %v", err)
+	}
+
+	data := rawDoc(t, bson.D{{Key: "etag", Value: "AP\x008="}, {Key: "raw", Value: []byte("AP8=")}})
 	update := upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_UPDATE, []*adiomv1.BsonValue{idPart(t, "", int32(1))}, data)
 	_, err = planPostgresUpdates(NewBSONRegistry(), meta, false, false, []*adiomv1.Update{update})
 	if err == nil || !strings.Contains(err.Error(), `U+0000 in value at "etag"`) {
