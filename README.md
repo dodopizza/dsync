@@ -65,6 +65,27 @@ Additionally, dsync supports load levels, rate limiting, namespace filtering and
 <table><thead><tr><th width="139.41015625">Type</th><th>Version</th><th>Status</th><th>Capabilities</th><th width="183.00390625">Notes</th></tr></thead><tbody><tr><td>S3 Storage</td><td><em>-</em></td><td>Available</td><td>Source, Sink</td><td>Export into and from S3 in JSON format. CDC isn't supported: use "--mode InitialSync"</td></tr><tr><td>File</td><td>-</td><td>Available</td><td>Source, Sink</td><td>Only CSV for now</td></tr></tbody></table>
 
 
+## Fork flags
+
+| Flag | Default | Scope | When to use |
+| --- | --- | --- | --- |
+| `--read-retries` | `8` | Source, initial copy | Retry transient reads, including Cosmos throttling (HTTP 429, MongoDB code 16500). Each retry restarts the task. |
+| `--read-retry-max-interval` | `10s` | Source, initial copy | Raise the wait limit if throttling persists. Neither read flag retries change streams or [delete passes](#cosmos-db-deletes). |
+| `--write-retries` | `8` | Destination | Retry transient write failures. |
+| `--write-retry-max-interval` | `30s` | Destination | Raise the wait limit if the destination needs more time to recover. |
+| `--page-buffer-ttl` | `1h` | Cosmos DB and MongoDB sources | Raise if the writer stalls longer between pages during the initial copy. |
+| `--cdc-resume-token-check-interval` | `1h` | MongoDB source only | Check that the oplog still covers the stream start during the initial copy. `0` disables the check. No effect on the Cosmos DB connector. |
+| `--delete-unique-conflicts` | `false` | MongoDB destination only | Delete the document that holds a conflicting unique key other than `_id` and retry once. Requires the same unique index on the source. |
+| `--infer-types` | `true` | File source, CSV | Set to `false` to keep nonempty cells as strings. |
+| `--document-mode` | `false` | PostgreSQL | Store or read whole documents in [document mode](#postgresql-document-mode). |
+| `--updated-at-column` | Unset | PostgreSQL document mode | Record the time of each insert or change. |
+| `--updated-at-field` | Unset | PostgreSQL document mode | Use a top-level date field for `--updated-at-column`. |
+| `--csharp-legacy-uuid` | `false` | PostgreSQL destination, column mode | Decode BSON subtype 3 UUIDs in C# legacy byte order. |
+| `--flow-name` | Unset | Flow | Keep saved state across connection string changes. Use a unique name per flow. |
+| `--meta-retries` | `10` | Metadata store | Retry transient errors in the [state store](#postgresql-state-store). |
+| `--meta-retry-max-interval` | `30s` | Metadata store | Limit the wait between metadata retries. |
+| `verify --once` | `false` | [Verify](#verify) | Compare once after the initial sync and exit. A mismatch returns a nonzero status. |
+
 ## PostgreSQL document mode
 
 With `--document-mode`, the PostgreSQL destination stores each source document as one row instead of mapping fields to columns. The destination runs no DDL: create the table beforehand.
