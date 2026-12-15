@@ -11,6 +11,60 @@ import (
 	adiomv1 "github.com/adiom-data/dsync/gen/adiom/v1"
 )
 
+func TestPlanPostgresUpsertDecodesBase64(t *testing.T) {
+	c := conn{sinkMetadata: map[string]sinkTableMetadata{"items": {
+		PrimaryKey: []string{"id"},
+		Columns: []sinkColumnMetadata{
+			{Name: "id"},
+			{Name: "etag", DatabaseType: "bytea", Nullable: true, ColumnComment: "dsync-decode:base64"},
+			{Name: "raw", DatabaseType: "bytea"},
+		},
+	}}}
+	meta, err := c.sinkTable("items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ input, want any }{
+		{"AP8=", []byte{0, 255}},
+		{"", []byte{}},
+		{[]byte("AP8="), []byte("AP8=")},
+		{nil, nil},
+	} {
+		op, err := planPostgresUpsert(meta, map[string]any{"id": 1, "etag": tc.input, "raw": "AP8="}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(op.values, []any{1, tc.want, "AP8="}) {
+			t.Fatalf("input %#v: values = %#v", tc.input, op.values)
+		}
+	}
+	for _, input := range []any{"AP8", "AQID!!!!", int32(7)} {
+		_, err := planPostgresUpsert(meta, map[string]any{"id": 1, "etag": input, "raw": "AP8="}, 0)
+		if err == nil || !strings.Contains(err.Error(), "etag") {
+			t.Fatalf("input %#v: expected etag error, got %v", input, err)
+		}
+	}
+}
+
+func TestSinkTableRejectsInvalidDecode(t *testing.T) {
+	for _, tc := range []struct{ typ, key, format string }{
+		{"text", "id", "base64"},
+		{"bytea", "etag", "base64"},
+		{"bytea", "id", "hex"},
+	} {
+		c := conn{sinkMetadata: map[string]sinkTableMetadata{"items": {
+			PrimaryKey: []string{tc.key},
+			Columns: []sinkColumnMetadata{
+				{Name: "id"},
+				{Name: "etag", DatabaseType: tc.typ, ColumnComment: "dsync-decode:" + tc.format},
+			},
+		}}}
+		if _, err := c.sinkTable("items"); err == nil || !strings.Contains(err.Error(), "etag") {
+			t.Fatalf("%+v: expected etag error, got %v", tc, err)
+		}
+	}
+}
+
 func TestPlanPostgresUpsertUsesReplacementSemantics(t *testing.T) {
 	metadata := sinkTableMetadata{
 		Columns: []sinkColumnMetadata{

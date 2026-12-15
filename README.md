@@ -234,6 +234,8 @@ COMMENT ON COLUMN public.items.tenant IS 'dsync-key:string';
 
 In column mode, BSON binary subtypes 4 and 3 map to PostgreSQL `uuid` in UUID columns. Subtype 3 requires `--csharp-legacy-uuid` and uses C# legacy byte order. Without this flag, dsync rejects subtype 3 at any depth.
 
+In column mode, `COMMENT ON COLUMN public.items.etag IS 'dsync-decode:base64';` makes dsync decode BSON strings into a non-key `bytea` column. Use standard base64 with padding where required (Go `base64.StdEncoding`). Generic binary and NULL pass through unchanged. Without the comment, PostgreSQL stores the ASCII bytes of the base64 string. Document mode ignores this comment. The conversion is one-way. Reverse sync and `verify` read `bytea` as BSON binary subtype 0, so a source string will not match.
+
 In `jsonb` columns, these rules apply at every depth, including inside arrays:
 
 * Subtype 0 becomes a base64 string. Empty binary becomes `""`. Earlier versions wrote nested subtype 0 as an object. A reverse sync from PostgreSQL to MongoDB cannot distinguish base64 strings from ordinary strings.

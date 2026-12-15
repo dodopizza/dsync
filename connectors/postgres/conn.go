@@ -3,6 +3,7 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/gob"
 	"encoding/json"
 	"errors"
@@ -200,6 +201,8 @@ type columnRow struct {
 	TableName   string
 	ColumnName  string
 }
+
+const decodeBase64 = "dsync-decode:base64"
 
 type sinkColumnMetadata struct {
 	TableSchema               string
@@ -939,6 +942,14 @@ func (c *conn) sinkTable(namespace string) (sinkTableMetadata, error) {
 		return sinkTableMetadata{}, fmt.Errorf("no primary key found for namespace %s", namespace)
 	}
 	for _, col := range metadata.Columns {
+		if strings.HasPrefix(col.ColumnComment, "dsync-decode:") {
+			if col.ColumnComment != decodeBase64 {
+				return sinkTableMetadata{}, shapeError(namespace, "unsupported decode format for column %q", col.Name)
+			}
+			if col.DatabaseType != "bytea" || slices.Contains(metadata.PrimaryKey, col.Name) {
+				return sinkTableMetadata{}, shapeError(namespace, "column %q must be a non-key bytea column for %s", col.Name, decodeBase64)
+			}
+		}
 		if err := metadata.SourceKeys.add(col.Name, col.DatabaseType, col.ColumnComment, col.NondeterministicCollation); err != nil {
 			return sinkTableMetadata{}, shapeError(namespace, "%v", err)
 		}
@@ -950,6 +961,20 @@ func (c *conn) sinkTable(namespace string) (sinkTableMetadata, error) {
 }
 
 func (col sinkColumnMetadata) bindValue(keys sourceKeyFormats, value any) (any, error) {
+	if col.ColumnComment == decodeBase64 {
+		switch v := value.(type) {
+		case nil, []byte:
+			return value, nil
+		case string:
+			data, err := base64.StdEncoding.DecodeString(v)
+			if err != nil {
+				return nil, fmt.Errorf("decode base64 column %q: %w", col.Name, err)
+			}
+			return data, nil
+		default:
+			return nil, fmt.Errorf("column %q requires a base64 string or generic binary, got %T", col.Name, value)
+		}
+	}
 	if col.DatabaseType == "jsonb" {
 		raw, err := json.Marshal(value)
 		if err != nil {
