@@ -36,15 +36,15 @@ func prepareDoc(doc bson.Raw, primaryKey []string) (bson.Raw, error) {
 	return doc, nil
 }
 
-func stripColumnNUL(data []byte, primaryKey []string) ([]byte, error) {
-	replacement, err := (documentRules{stripNUL: true}).fields(data, "", false, primaryKey)
+func stripColumnNUL(data []byte, rejectNULColumns []string) ([]byte, error) {
+	replacement, err := (documentRules{stripNUL: true}).fields(data, "", false, rejectNULColumns)
 	if replacement != nil || err != nil {
 		return replacement, err
 	}
 	return data, nil
 }
 
-func (r documentRules) fields(doc bson.Raw, path string, array bool, primaryKey []string) ([]byte, error) {
+func (r documentRules) fields(doc bson.Raw, path string, array bool, rejectNULColumns []string) ([]byte, error) {
 	elements, err := doc.Elements()
 	if err != nil {
 		return nil, fmt.Errorf("malformed BSON document")
@@ -74,7 +74,7 @@ func (r documentRules) fields(doc bson.Raw, path string, array bool, primaryKey 
 					return nil, err
 				}
 			}
-			if primaryKey != nil && (key == idField || slices.Contains(primaryKey, key) && (r.checkKey == nil || key != docIDColumn)) {
+			if rejectNULColumns != nil && (key == idField || slices.Contains(rejectNULColumns, key) && (r.checkKey == nil || key != docIDColumn)) {
 				rules.stripNUL = false
 			}
 		}

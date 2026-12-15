@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	adiomv1 "github.com/adiom-data/dsync/gen/adiom/v1"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestPlanPostgresUpsertDecodesBase64(t *testing.T) {
@@ -38,11 +39,18 @@ func TestPlanPostgresUpsertDecodesBase64(t *testing.T) {
 			t.Fatalf("input %#v: values = %#v", tc.input, op.values)
 		}
 	}
-	for _, input := range []any{"AP8", "AQID!!!!", int32(7)} {
+	for _, input := range []any{"AP8", "AP9=", "AQID!!!!", int32(7)} {
 		_, err := planPostgresUpsert(meta, map[string]any{"id": 1, "etag": input, "raw": "AP8="}, 0)
 		if err == nil || !strings.Contains(err.Error(), "etag") {
 			t.Fatalf("input %#v: expected etag error, got %v", input, err)
 		}
+	}
+
+	data := rawDoc(t, bson.D{{Key: "etag", Value: "AP\x008="}, {Key: "raw", Value: "AP8="}})
+	update := upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_UPDATE, []*adiomv1.BsonValue{idPart(t, "", int32(1))}, data)
+	_, err = planPostgresUpdates(NewBSONRegistry(), meta, false, false, []*adiomv1.Update{update})
+	if err == nil || !strings.Contains(err.Error(), `U+0000 in value at "etag"`) {
+		t.Fatalf("expected NUL error for etag, got %v", err)
 	}
 }
 
