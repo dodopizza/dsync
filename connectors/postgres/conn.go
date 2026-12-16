@@ -944,7 +944,7 @@ func (c *conn) sinkTable(namespace string) (sinkTableMetadata, error) {
 	}
 	metadata.RejectNULColumns = slices.Clip(metadata.PrimaryKey)
 	for _, col := range metadata.Columns {
-		if strings.HasPrefix(col.ColumnComment, "dsync-decode") {
+		if col.ColumnComment == "dsync-decode" || strings.HasPrefix(col.ColumnComment, "dsync-decode:") {
 			if col.ColumnComment != decodeBase64 {
 				return sinkTableMetadata{}, shapeError(namespace, "unsupported decode format for column %q", col.Name)
 			}
