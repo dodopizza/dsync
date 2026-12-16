@@ -39,7 +39,7 @@ func TestPlanPostgresUpsertDecodesBase64(t *testing.T) {
 			t.Fatalf("input %#v: values = %#v", tc.input, op.values)
 		}
 	}
-	for _, input := range []any{"AP8", "AP9=", "AQID!!!!", int32(7)} {
+	for _, input := range []any{"AP8", "AP9=", "AP8=\n", "AP\r\n8=", "AP\r8=", "AQID!!!!", int32(7)} {
 		_, err := planPostgresUpsert(meta, map[string]any{"id": 1, "etag": input, "raw": []byte("AP8=")}, 0)
 		if err == nil || !strings.Contains(err.Error(), "etag") {
 			t.Fatalf("input %#v: expected etag error, got %v", input, err)
@@ -60,16 +60,18 @@ func TestPlanPostgresUpsertDecodesBase64(t *testing.T) {
 }
 
 func TestSinkTableRejectsInvalidDecode(t *testing.T) {
-	for _, tc := range []struct{ typ, key, format string }{
-		{"text", "id", "base64"},
-		{"bytea", "etag", "base64"},
-		{"bytea", "id", "hex"},
+	for _, tc := range []struct{ typ, key, comment string }{
+		{"text", "id", "dsync-decode:base64"},
+		{"bytea", "etag", "dsync-decode:base64"},
+		{"bytea", "id", "dsync-decode"},
+		{"bytea", "id", "dsync-decode:"},
+		{"bytea", "id", "dsync-decode:hex"},
 	} {
 		c := conn{sinkMetadata: map[string]sinkTableMetadata{"items": {
 			PrimaryKey: []string{tc.key},
 			Columns: []sinkColumnMetadata{
 				{Name: "id"},
-				{Name: "etag", DatabaseType: tc.typ, ColumnComment: "dsync-decode:" + tc.format},
+				{Name: "etag", DatabaseType: tc.typ, ColumnComment: tc.comment},
 			},
 		}}}
 		if _, err := c.sinkTable("items"); err == nil || !strings.Contains(err.Error(), "etag") {
