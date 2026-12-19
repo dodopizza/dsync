@@ -3,6 +3,7 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/gob"
 	"encoding/json"
 	"errors"
@@ -201,6 +202,8 @@ type columnRow struct {
 	ColumnName  string
 }
 
+const decodeBase64 = "dsync-decode:base64"
+
 type sinkColumnMetadata struct {
 	TableSchema               string
 	TableName                 string
@@ -216,9 +219,10 @@ type sinkColumnMetadata struct {
 }
 
 type sinkTableMetadata struct {
-	Columns    []sinkColumnMetadata
-	PrimaryKey []string
-	SourceKeys sourceKeyFormats
+	Columns          []sinkColumnMetadata
+	PrimaryKey       []string
+	SourceKeys       sourceKeyFormats
+	RejectNULColumns []string
 }
 
 func getPrimaryKey(primaryKeys []string, data map[string]interface{}) []interface{} {
@@ -938,7 +942,17 @@ func (c *conn) sinkTable(namespace string) (sinkTableMetadata, error) {
 	if len(metadata.PrimaryKey) == 0 {
 		return sinkTableMetadata{}, fmt.Errorf("no primary key found for namespace %s", namespace)
 	}
+	metadata.RejectNULColumns = slices.Clip(metadata.PrimaryKey)
 	for _, col := range metadata.Columns {
+		if strings.HasPrefix(col.ColumnComment, "dsync-decode") {
+			if col.ColumnComment != decodeBase64 {
+				return sinkTableMetadata{}, shapeError(namespace, "unsupported decode format for column %q", col.Name)
+			}
+			if col.DatabaseType != "bytea" || slices.Contains(metadata.PrimaryKey, col.Name) {
+				return sinkTableMetadata{}, shapeError(namespace, "column %q must be a non-key bytea column for %s", col.Name, decodeBase64)
+			}
+			metadata.RejectNULColumns = append(metadata.RejectNULColumns, col.Name)
+		}
 		if err := metadata.SourceKeys.add(col.Name, col.DatabaseType, col.ColumnComment, col.NondeterministicCollation); err != nil {
 			return sinkTableMetadata{}, shapeError(namespace, "%v", err)
 		}
@@ -950,6 +964,26 @@ func (c *conn) sinkTable(namespace string) (sinkTableMetadata, error) {
 }
 
 func (col sinkColumnMetadata) bindValue(keys sourceKeyFormats, value any) (any, error) {
+	if col.ColumnComment == decodeBase64 {
+		switch v := value.(type) {
+		case nil, []byte:
+			return value, nil
+		case string:
+			if strings.ContainsAny(v, "\r\n") {
+				return nil, fmt.Errorf("decode base64 column %q: CR and LF are not allowed", col.Name)
+			}
+			data, err := base64.StdEncoding.Strict().DecodeString(v)
+			if err != nil {
+				return nil, fmt.Errorf("decode base64 column %q: %w", col.Name, err)
+			}
+			return data, nil
+		default:
+			return nil, fmt.Errorf("column %q requires a base64 string or generic binary, got %T", col.Name, value)
+		}
+	}
+	if _, ok := value.(string); ok && col.DatabaseType == "bytea" {
+		return nil, fmt.Errorf("bytea column %q rejects BSON strings: use generic binary or, for non-key base64 values, add COMMENT '%s'", col.Name, decodeBase64)
+	}
 	if col.DatabaseType == "jsonb" {
 		raw, err := json.Marshal(value)
 		if err != nil {
@@ -1169,7 +1203,7 @@ func (c *conn) WriteData(ctx context.Context, r *connect.Request[adiomv1.WriteDa
 		if err := metadata.SourceKeys.checkDocument(data, nil, c.settings.CSharpLegacyUUID); err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("document %d: %w", i, err))
 		}
-		data, err := stripColumnNUL(data, metadata.PrimaryKey)
+		data, err := stripColumnNUL(data, metadata.RejectNULColumns)
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("document %d: %w", i, err))
 		}
@@ -1308,7 +1342,7 @@ func planPostgresUpdates(reg *bson.Registry, metadata sinkTableMetadata, hasID, 
 		}
 		switch update.GetType() {
 		case adiomv1.UpdateType_UPDATE_TYPE_INSERT, adiomv1.UpdateType_UPDATE_TYPE_UPDATE:
-			data, err := stripColumnNUL(update.GetData(), metadata.PrimaryKey)
+			data, err := stripColumnNUL(update.GetData(), metadata.RejectNULColumns)
 			if err != nil {
 				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("update %d: %w", i, err))
 			}

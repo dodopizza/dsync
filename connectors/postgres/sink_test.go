@@ -9,7 +9,101 @@ import (
 
 	"connectrpc.com/connect"
 	adiomv1 "github.com/adiom-data/dsync/gen/adiom/v1"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+func TestPlanPostgresUpsertDecodesBase64(t *testing.T) {
+	c := conn{sinkMetadata: map[string]sinkTableMetadata{"items": {
+		PrimaryKey: []string{"id"},
+		Columns: []sinkColumnMetadata{
+			{Name: "id"},
+			{Name: "etag", DatabaseType: "bytea", Nullable: true, ColumnComment: "dsync-decode:base64"},
+			{Name: "raw", DatabaseType: "bytea"},
+		},
+	}}}
+	meta, err := c.sinkTable("items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ input, want any }{
+		{"AP8=", []byte{0, 255}},
+		{"", []byte{}},
+		{[]byte("AP8="), []byte("AP8=")},
+		{nil, nil},
+	} {
+		op, err := planPostgresUpsert(meta, map[string]any{"id": 1, "etag": tc.input, "raw": []byte("AP8=")}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(op.values, []any{1, tc.want, []byte("AP8=")}) {
+			t.Fatalf("input %#v: values = %#v", tc.input, op.values)
+		}
+	}
+	for _, input := range []any{"AP8", "AP9=", "AP8=\n", "AP\r\n8=", "AP\r8=", "AQID!!!!", int32(7)} {
+		_, err := planPostgresUpsert(meta, map[string]any{"id": 1, "etag": input, "raw": []byte("AP8=")}, 0)
+		if err == nil || !strings.Contains(err.Error(), "etag") {
+			t.Fatalf("input %#v: expected etag error, got %v", input, err)
+		}
+	}
+
+	_, err = planPostgresUpsert(meta, map[string]any{"id": 1, "raw": "AP8="}, 0)
+	if err == nil || !strings.Contains(err.Error(), `"raw"`) || !strings.Contains(err.Error(), "COMMENT 'dsync-decode:base64'") {
+		t.Fatalf("expected decode comment hint for raw, got %v", err)
+	}
+
+	data := rawDoc(t, bson.D{{Key: "etag", Value: "AP\x008="}, {Key: "raw", Value: []byte("AP8=")}})
+	update := upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_UPDATE, []*adiomv1.BsonValue{idPart(t, "", int32(1))}, data)
+	_, err = planPostgresUpdates(NewBSONRegistry(), meta, false, false, []*adiomv1.Update{update})
+	if err == nil || !strings.Contains(err.Error(), `U+0000 in value at "etag"`) {
+		t.Fatalf("expected NUL error for etag, got %v", err)
+	}
+
+	for _, input := range []bson.Binary{{Subtype: bson.TypeBinaryUUID, Data: make([]byte, 16)}, {Subtype: bson.TypeBinaryUserDefined, Data: []byte{1}}} {
+		data := rawDoc(t, bson.D{{Key: "etag", Value: input}, {Key: "raw", Value: []byte("AP8=")}})
+		update := upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_UPDATE, []*adiomv1.BsonValue{idPart(t, "", int32(1))}, data)
+		_, err = planPostgresUpdates(NewBSONRegistry(), meta, false, false, []*adiomv1.Update{update})
+		if err == nil || !strings.Contains(err.Error(), `"etag"`) {
+			t.Fatalf("subtype %d: expected etag error, got %v", input.Subtype, err)
+		}
+	}
+}
+
+func TestByteaKeyRejectsStrings(t *testing.T) {
+	meta := sinkTableMetadata{PrimaryKey: []string{"id"}, Columns: []sinkColumnMetadata{{Name: "id", DatabaseType: "bytea"}}}
+	op, err := planPostgresUpsert(meta, map[string]any{"id": []byte{0, 255}}, 0)
+	if err != nil || !reflect.DeepEqual(op.values, []any{[]byte{0, 255}}) {
+		t.Fatalf("binary key: values = %#v, err = %v", op.values, err)
+	}
+	if _, err := planPostgresUpsert(meta, map[string]any{"id": "AP8="}, 0); err == nil || !strings.Contains(err.Error(), `"id"`) {
+		t.Fatalf("upsert: expected id error, got %v", err)
+	}
+	_, err = planPostgresUpdates(NewBSONRegistry(), meta, false, false, []*adiomv1.Update{deleteUpdate(idPart(t, "", "AP8="))})
+	if err == nil || !strings.Contains(err.Error(), `"id"`) {
+		t.Fatalf("delete: expected id error, got %v", err)
+	}
+}
+
+func TestSinkTableRejectsInvalidDecode(t *testing.T) {
+	for _, tc := range []struct{ typ, key, comment string }{
+		{"text", "id", "dsync-decode:base64"},
+		{"bytea", "etag", "dsync-decode:base64"},
+		{"bytea", "id", "dsync-decode"},
+		{"bytea", "id", "dsync-decode:"},
+		{"bytea", "id", "dsync-decode:hex"},
+		{"bytea", "id", "dsync-decode=base64"},
+	} {
+		c := conn{sinkMetadata: map[string]sinkTableMetadata{"items": {
+			PrimaryKey: []string{tc.key},
+			Columns: []sinkColumnMetadata{
+				{Name: "id"},
+				{Name: "etag", DatabaseType: tc.typ, ColumnComment: tc.comment},
+			},
+		}}}
+		if _, err := c.sinkTable("items"); err == nil || !strings.Contains(err.Error(), "etag") {
+			t.Fatalf("%+v: expected etag error, got %v", tc, err)
+		}
+	}
+}
 
 func TestPlanPostgresUpsertUsesReplacementSemantics(t *testing.T) {
 	metadata := sinkTableMetadata{

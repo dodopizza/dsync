@@ -382,6 +382,28 @@ func TestWriteUpdatesDeadlockIsAborted(t *testing.T) {
 	assert.Equal(t, map[int32]string{1: failedValue, 2: failedValue, 3: failedValue}, f.rows(ctx, t))
 }
 
+func TestWriteBase64Bytea(t *testing.T) {
+	ctx := testContext(t)
+	f := newWriteFixture(ctx, t)
+	_, err := f.conn.c.Exec(ctx, fmt.Sprintf(`ALTER TABLE %[1]s ALTER COLUMN v TYPE bytea USING v::bytea;
+COMMENT ON COLUMN %[1]s.v IS 'dsync-decode:base64'`, f.table))
+	require.NoError(t, err)
+	f.conn.sinkMetadata, err = getSinkTableMetadata(ctx, f.conn.c, f.conn.pkeys)
+	require.NoError(t, err)
+
+	var got []byte
+	query := "SELECT v FROM " + f.table + " WHERE id = 1"
+	require.NoError(t, f.writeData(ctx, item(t, 1, "AP8=")))
+	require.NoError(t, f.conn.c.QueryRow(ctx, query).Scan(&got))
+	require.Equal(t, []byte{0, 255}, got)
+
+	require.NoError(t, f.writeUpdates(ctx, upsert(t, 1, "+w==")))
+	require.NoError(t, f.conn.c.QueryRow(ctx, query).Scan(&got))
+	require.Equal(t, []byte{251}, got)
+
+	require.ErrorContains(t, f.writeData(ctx, item(t, 2, "AP\x008=")), "U+0000")
+}
+
 func TestWriteDataReplayIsIdempotent(t *testing.T) {
 	ctx := testContext(t)
 	f := newWriteFixture(ctx, t)

@@ -92,6 +92,40 @@ func TestColumnModeUpdateWindowForOneIDKeepsOrderKindsAndOverwritesTheKeyFromThe
 	assert.Len(t, ops[6].values, 1)
 }
 
+func TestColumnModeDecodesBase64OnUpsertAndDeletesByID(t *testing.T) {
+	meta := sinkTableMetadata{
+		PrimaryKey: []string{"_id"},
+		Columns: []sinkColumnMetadata{
+			{Name: "_id"},
+			{Name: "etag", DatabaseType: "bytea", ColumnComment: "dsync-decode:base64"},
+		},
+	}
+	id := []*adiomv1.BsonValue{idPart(t, "_id", "key")}
+	ops, err := planPostgresUpdates(NewBSONRegistry(), meta, true, false, []*adiomv1.Update{
+		upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_INSERT, id, rawDoc(t, bson.M{"etag": "AP8="})),
+		upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_UPDATE, id, rawDoc(t, bson.M{"etag": "+w=="})),
+		deleteUpdate(id...),
+	})
+	require.NoError(t, err)
+	require.Len(t, ops, 3)
+	assert.Equal(t, []any{"key", []byte{0, 255}}, ops[0].values)
+	assert.Equal(t, []any{"key", []byte{251}}, ops[1].values)
+	assert.True(t, ops[2].delete)
+	assert.Equal(t, []string{"_id"}, ops[2].columns)
+	assert.Equal(t, []any{"key"}, ops[2].values)
+}
+
+func TestColumnModeDeleteDecodesBase64ShardPart(t *testing.T) {
+	meta := sinkTableMetadata{PrimaryKey: []string{"_id"}, Columns: []sinkColumnMetadata{{Name: "_id"}, {Name: "etag", DatabaseType: "bytea", Nullable: true, ColumnComment: decodeBase64}}}
+	id := idPart(t, "_id", "key")
+	ops, err := planPostgresUpdates(NewBSONRegistry(), meta, true, false, []*adiomv1.Update{deleteUpdate(id, idPart(t, "etag", "AP8="))})
+	require.NoError(t, err)
+	require.Len(t, ops, 1)
+	assert.Equal(t, []any{"key", []byte{0, 255}}, ops[0].values)
+	_, err = planPostgresUpdates(NewBSONRegistry(), meta, true, false, []*adiomv1.Update{deleteUpdate(id, idPart(t, "etag", "AP8"))})
+	require.ErrorContains(t, err, `"etag"`)
+}
+
 func TestColumnModeDeleteKeepsTheSourceShard(t *testing.T) {
 	meta := sinkTableMetadata{PrimaryKey: []string{"_id"}, Columns: []sinkColumnMetadata{{Name: "_id"}, {Name: "tenant", Nullable: true}}}
 	id := idPart(t, "_id", "same-id")
