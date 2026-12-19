@@ -400,6 +400,8 @@ COMMENT ON COLUMN %[1]s.v IS 'dsync-decode:base64'`, f.table))
 	require.NoError(t, f.writeUpdates(ctx, upsert(t, 1, "+w==")))
 	require.NoError(t, f.conn.c.QueryRow(ctx, query).Scan(&got))
 	require.Equal(t, []byte{251}, got)
+
+	require.ErrorContains(t, f.writeData(ctx, item(t, 2, "AP\x008=")), "U+0000")
 }
 
 func TestWriteDataReplayIsIdempotent(t *testing.T) {

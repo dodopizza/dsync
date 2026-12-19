@@ -57,6 +57,30 @@ func TestPlanPostgresUpsertDecodesBase64(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `U+0000 in value at "etag"`) {
 		t.Fatalf("expected NUL error for etag, got %v", err)
 	}
+
+	for _, input := range []bson.Binary{{Subtype: bson.TypeBinaryUUID, Data: make([]byte, 16)}, {Subtype: bson.TypeBinaryUserDefined, Data: []byte{1}}} {
+		data := rawDoc(t, bson.D{{Key: "etag", Value: input}, {Key: "raw", Value: []byte("AP8=")}})
+		update := upsertUpdate(adiomv1.UpdateType_UPDATE_TYPE_UPDATE, []*adiomv1.BsonValue{idPart(t, "", int32(1))}, data)
+		_, err = planPostgresUpdates(NewBSONRegistry(), meta, false, false, []*adiomv1.Update{update})
+		if err == nil || !strings.Contains(err.Error(), `"etag"`) {
+			t.Fatalf("subtype %d: expected etag error, got %v", input.Subtype, err)
+		}
+	}
+}
+
+func TestByteaKeyRejectsStrings(t *testing.T) {
+	meta := sinkTableMetadata{PrimaryKey: []string{"id"}, Columns: []sinkColumnMetadata{{Name: "id", DatabaseType: "bytea"}}}
+	op, err := planPostgresUpsert(meta, map[string]any{"id": []byte{0, 255}}, 0)
+	if err != nil || !reflect.DeepEqual(op.values, []any{[]byte{0, 255}}) {
+		t.Fatalf("binary key: values = %#v, err = %v", op.values, err)
+	}
+	if _, err := planPostgresUpsert(meta, map[string]any{"id": "AP8="}, 0); err == nil || !strings.Contains(err.Error(), `"id"`) {
+		t.Fatalf("upsert: expected id error, got %v", err)
+	}
+	_, err = planPostgresUpdates(NewBSONRegistry(), meta, false, false, []*adiomv1.Update{deleteUpdate(idPart(t, "", "AP8="))})
+	if err == nil || !strings.Contains(err.Error(), `"id"`) {
+		t.Fatalf("delete: expected id error, got %v", err)
+	}
 }
 
 func TestSinkTableRejectsInvalidDecode(t *testing.T) {
@@ -66,6 +90,7 @@ func TestSinkTableRejectsInvalidDecode(t *testing.T) {
 		{"bytea", "id", "dsync-decode"},
 		{"bytea", "id", "dsync-decode:"},
 		{"bytea", "id", "dsync-decode:hex"},
+		{"bytea", "id", "dsync-decode=base64"},
 	} {
 		c := conn{sinkMetadata: map[string]sinkTableMetadata{"items": {
 			PrimaryKey: []string{tc.key},
