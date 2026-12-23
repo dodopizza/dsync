@@ -18,7 +18,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/adiom-data/dsync/logger"
 	"github.com/adiom-data/dsync/protocol/iface"
 	runnerLocal "github.com/adiom-data/dsync/runners/local"
 	"github.com/rivo/tview"
@@ -285,7 +284,7 @@ func convertNamespaceMapToStringKeys(originalMap map[iface.Namespace]*iface.Name
 }
 
 // Push updates using SSE server
-func progressUpdatesHandler(runnerCtx context.Context, runner *runnerLocal.RunnerLocal, errorLog *logger.ReverseBuffer, w http.ResponseWriter, r *http.Request, mut *sync.Mutex) {
+func progressUpdatesHandler(runnerCtx context.Context, runner *runnerLocal.RunnerLocal, w http.ResponseWriter, r *http.Request, mut *sync.Mutex) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -305,14 +304,13 @@ func progressUpdatesHandler(runnerCtx context.Context, runner *runnerLocal.Runne
 			Elapsed            string
 			TotalProgress      int64
 			TotalThroughput    float64
-			ErrorLogString     string
+			ErrorLogString     string // The bundled page calls .replace() even when the log is empty.
 			NsProgressMap      map[string]*iface.NamespaceStatus
 		}{
 			RunnerSyncProgress: progress,
 			Elapsed:            elapsed.String(),
 			TotalProgress:      int64(percentCompleteTotal(progress)),
 			TotalThroughput:    progress.Throughput,
-			ErrorLogString:     errorLog.String(),
 			NsProgressMap:      convertedNamespaceMap,
 		}
 

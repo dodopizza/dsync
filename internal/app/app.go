@@ -74,12 +74,7 @@ func runDsync(c *cli.Context) error {
 		go servePprof(int(o.PprofPort))
 	}
 
-	var needWebServer bool
-	var wsErrorLog *logger.ReverseBuffer // web server error log
-	//XXX: potentially need a better way to express that can have either CLI, web, or neither. But not both because of error log capture.
-	if !o.Progress { // if no CLI progress requested, we need to start a web server
-		needWebServer = true
-	}
+	needWebServer := !o.Progress
 	var server *http.Server
 
 	// set up logging
@@ -102,8 +97,6 @@ func runDsync(c *cli.Context) error {
 		}
 	}
 	if needWebServer {
-		wsErrorLog = new(logger.ReverseBuffer)
-		lo.ErrorView = wsErrorLog
 		host := fmt.Sprintf("%v:%d", o.WebHost, o.WebPort)
 		slog.Info("Starting web server to serve progress report on " + host)
 		server = &http.Server{
@@ -358,7 +351,7 @@ func runDsync(c *cli.Context) error {
 		// than one window open.
 		var mut sync.Mutex
 		server.Handler = progressMux(func(w http.ResponseWriter, req *http.Request) {
-			progressUpdatesHandler(runnerCtx, r, wsErrorLog, w, req, &mut)
+			progressUpdatesHandler(runnerCtx, r, w, req, &mut)
 		})
 		wg.Add(1)
 		go func() {
