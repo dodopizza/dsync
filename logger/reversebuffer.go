@@ -1,34 +1,27 @@
 package logger
 
-import (
-	"bytes"
-)
+import "sync"
 
-// ReverseBuffer is a custom buffer that prepends new data to the beginning of the buffer.
+const maxReverseBufferBytes = 64 << 10
+
 type ReverseBuffer struct {
-	bytes.Buffer
+	mu   sync.Mutex
+	data [maxReverseBufferBytes]byte
+	size int
 }
 
-// Write prepends the new data to the beginning of the buffer.
-func (rb *ReverseBuffer) Write(p []byte) (n int, err error) {
-	// Store existing buffer data in a temporary buffer
-	tempBuffer := make([]byte, rb.Len())
-	copy(tempBuffer, rb.Bytes())
-
-	// Reset the original buffer
-	rb.Reset()
-
-	// Write the new data first
-	n, err = rb.Buffer.Write(p)
-	if err != nil {
-		return n, err
-	}
-
-	// Append the old data back to the buffer
-	_, err = rb.Buffer.Write(tempBuffer)
-	if err != nil {
-		return n, err
-	}
-
+func (rb *ReverseBuffer) Write(p []byte) (int, error) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	n := min(len(p), len(rb.data))
+	copy(rb.data[n:], rb.data[:rb.size])
+	copy(rb.data[:], p[:n])
+	rb.size = min(rb.size+n, len(rb.data))
 	return len(p), nil
+}
+
+func (rb *ReverseBuffer) String() string {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	return string(rb.data[:rb.size])
 }

@@ -85,7 +85,7 @@ func runDsync(c *cli.Context) error {
 	// set up logging
 	lo := logger.Options{Verbosity: o.Verbosity}
 
-	errorTextView := tview.NewTextView().SetScrollable(true).SetDynamicColors(true).ScrollToEnd()
+	errorTextView := tview.NewTextView().SetScrollable(true).SetDynamicColors(true).SetMaxLines(1000).ScrollToEnd()
 	if o.Logfile != "" { // need to log to a file
 		logFile, err := os.OpenFile(o.Logfile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err != nil {
@@ -105,7 +105,6 @@ func runDsync(c *cli.Context) error {
 		wsErrorLog = new(logger.ReverseBuffer)
 		lo.ErrorView = wsErrorLog
 		host := fmt.Sprintf("%v:%d", o.WebHost, o.WebPort)
-		slog.Info("Starting web server to serve progress report on " + host)
 		server = &http.Server{
 			Addr:              host,
 			ReadHeaderTimeout: time.Second * 10,
@@ -363,6 +362,7 @@ func runDsync(c *cli.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			slog.Info("Starting web server to serve progress report on " + server.Addr)
 			err := server.ListenAndServe()
 			if err == http.ErrServerClosed {
 				return
